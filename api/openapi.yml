@@ -388,6 +388,89 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
 
+  /proposals/search:
+    get:
+      operationId: indexerSearchProposals
+      summary: Search proposals (indexer)
+      description: |
+        Served by the Rust event indexer (`indexer/`).
+        Queries the proposal search index (migration `003_add_proposal_search.sql`)
+        for proposals whose title or description match the supplied query.
+
+        Results are ranked by relevance and then by recency (newest first).
+        Empty proposals (blank title and description) and deleted proposals are
+        excluded from results.
+      tags: [proposals]
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: |
+            Search term matched against proposal titles and descriptions.
+            Leading/trailing whitespace is trimmed; an empty query returns `400`.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+          example: treasury
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of results to return. Default 20, capped at 50.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+          example: 20
+        - name: offset
+          in: query
+          required: false
+          description: Number of ranked results to skip.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+          example: 0
+      responses:
+        '200':
+          description: Ranked search results.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProposalSearchResult'
+              examples:
+                matches:
+                  summary: Matching proposals ranked by recency
+                  value:
+                    - id: 42
+                      title: "Increase Treasury Allocation"
+                      description: "Allocate 10M tokens from the treasury to fund development."
+                      state: active
+                      start_time: 1700000000
+                      end_time: 1700604800
+                      rank: 0.87
+                empty:
+                  summary: No matching proposals
+                  value: []
+        '400':
+          description: Missing or invalid query parameters (e.g. empty `q`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: INVALID_PARAM
+                message: "q must be a non-empty string"
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
   /proposals/{id}:
     get:
       operationId: indexerGetProposal
@@ -576,6 +659,44 @@ components:
             `0` when no timelock is configured or the proposal has not passed.
           example: 1700691200
       required: [id, proposer, title, description, quorum, votes_yes, votes_no, votes_abstain, start_time, end_time, state, execute_after]
+
+    ProposalSearchResult:
+      type: object
+      description: |
+        A proposal returned by the search endpoint. Includes the summary fields
+        plus the description snippet and relevance rank used for ordering.
+      properties:
+        id:
+          type: integer
+          description: Unique numeric proposal ID.
+          example: 42
+        title:
+          type: string
+          description: Proposal title.
+          example: "Increase Treasury Allocation"
+        description:
+          type: string
+          description: Proposal description.
+          example: "Allocate 10M tokens from the treasury to fund development."
+        state:
+          $ref: '#/components/schemas/ProposalState'
+        start_time:
+          type: integer
+          description: Unix timestamp when voting opens.
+          example: 1700000000
+        end_time:
+          type: integer
+          description: Unix timestamp when voting closes.
+          example: 1700604800
+        rank:
+          type: number
+          format: float
+          minimum: 0
+          description: |
+            Relevance score assigned by the search index. Higher values rank
+            first; ties are broken by recency (newest `start_time` first).
+          example: 0.87
+      required: [id, title, description, state, start_time, end_time, rank]
 
     VoteRecord:
       type: object

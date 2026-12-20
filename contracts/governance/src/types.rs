@@ -125,6 +125,14 @@ pub enum ContractError {
     InvalidTemplateId = 52,
     /// 53 – New quorum is below the configured minimum quorum floor (MIN_QUORUM_BPS)
     QuorumBelowFloor = 53,
+    /// 54 – Proposal comment body exceeds the maximum allowed byte length
+    CommentTooLong = 54,
+    /// 55 – Proposal comment references a parent comment that does not exist
+    CommentNotFound = 55,
+    /// 56 – Proposal comment has been hidden by the admin and cannot be replied to
+    CommentHidden = 56,
+    /// 57 – Proposal comment counter overflowed (u64::MAX reached)
+    CommentCountOverflow = 57,
 }
 
 /// Different types of proposals the governance contract supports.
@@ -463,6 +471,23 @@ pub enum DataKey {
     /// `0` means use the default of `MIN_QUORUM_BPS` (10 = 0.1% of supply).
     /// Set during `initialize`; enforced by `update_quorum`.
     MinQuorumBps,
+
+    /// Monotonic counter used to assign off-chain discussion comment IDs (instance storage).
+    /// Key space: singleton — only one `CommentCount` entry exists.
+    CommentCount,
+
+    /// A single off-chain discussion comment keyed by its ID (persistent storage).
+    /// Key space: one entry per unique `u64` comment ID.
+    /// See [`ProposalComment`] for the stored struct.
+    ProposalComment(u64),
+
+    /// Ordered list of top-level comment IDs for `proposal_id` (persistent storage).
+    /// Key space: one entry per unique proposal ID.
+    ProposalCommentList(u64),
+
+    /// Ordered list of reply comment IDs for `parent_id` (persistent storage).
+    /// Key space: one entry per unique parent comment ID.
+    CommentReplies(u64),
 }
 
 #[contracttype]
@@ -475,6 +500,32 @@ pub struct VoteRecord {
     /// the voter did not attach a comment, or when voting via
     /// `cast_vote_with_delegators` (which does not accept a comment).
     pub comment_hash: Option<String>,
+}
+
+/// An off-chain discussion comment attached to a proposal.
+///
+/// The comment body itself is pinned to IPFS; only its content identifier
+/// (`ipfs_hash`) is stored on-chain. Comments may be threaded by setting
+/// `parent_id` to the ID of an existing comment on the same proposal.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct ProposalComment {
+    /// Unique, monotonically assigned comment ID.
+    pub id: u64,
+    /// Proposal this comment belongs to.
+    pub proposal_id: u64,
+    /// Address that posted the comment.
+    pub author: Address,
+    /// IPFS CID (or other content hash) of the pinned comment body.
+    pub ipfs_hash: String,
+    /// ID of the parent comment for threaded replies; `None` for top-level comments.
+    pub parent_id: Option<u64>,
+    /// Unix timestamp at which the comment was posted.
+    pub created_at: u64,
+    /// Whether the admin has hidden this comment from listings.
+    pub hidden: bool,
+    /// Whether the admin has flagged this comment for review.
+    pub flagged: bool,
 }
 
 /// Snapshot of all governance contract configuration values.

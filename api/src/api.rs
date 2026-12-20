@@ -8,6 +8,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use serde::Deserialize;
 use serde_json::json;
 use std::sync::{Arc, RwLock};
 use utoipa::OpenApi as _;
@@ -101,6 +102,66 @@ pub async fn list_proposals(
     Json(indexer.list_proposals(state_filter, offset, limit))
 }
 
+/// Query parameters for the proposal search endpoint.
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+pub struct ProposalSearchParams {
+    /// Free-text query matched against proposal title and description.
+    pub q: String,
+    /// Maximum number of results to return (default 20, capped at 50).
+    pub limit: Option<usize>,
+}
+
+/// Search proposals by title/description using the indexer's search index.
+///
+/// Results are ranked by recency (newest first). Empty or deleted proposals
+/// are excluded from the result set.
+#[utoipa::path(
+    get,
+    path = "/proposals/search",
+    params(ProposalSearchParams),
+    responses(
+        (status = 200, description = "Ranked list of matching proposals", body = Vec<ProposalSummary>),
+        (status = 400, description = "Invalid search query", body = ApiError)
+    )
+)]
+pub async fn search_proposals(
+    State(state): State<AppState>,
+    Query(params): Query<ProposalSearchParams>,
+) -> Result<Json<Vec<ProposalSummary>>, (StatusCode, Json<serde_json::Value>)> {
+    let query = params.q.trim();
+    if query.is_empty() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "InvalidQuery",
+            "Search query must not be empty",
+        ));
+    }
+    if query.chars().count() > 200 {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "InvalidQuery",
+            "Search query must be at most 200 characters",
+        ));
+    }
+
+    let limit = params.limit.unwrap_or(20).clamp(1, 50);
+    let indexer = state.indexer.read().unwrap();
+    let mut results = indexer.search_proposals(query);
+
+    // Exclude empty or deleted proposals.
+    results.retain(|p| {
+        !p.deleted
+            && !p.title.trim().is_empty()
+            && !p.description.trim().is_empty()
+    });
+
+    // Rank by recency: newest proposals first.
+    results.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+    results.truncate(limit);
+
+    Ok(Json(results))
+}
+
 /// Get a single proposal by ID.
 #[utoipa::path(
     get,
@@ -185,4 +246,22 @@ pub async fn ingest_event(
 )]
 pub async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
     Json(ApiDoc::openapi())
+}
+
+/// Build the axum router with all API routes registered.
+///
+/// Note: `/proposals/search` is registered before `/proposals/{id}` so that
+/// the static segment takes precedence over the path parameter.
+pub fn router(state: AppState) -> axum::Router {
+    use axum::routing::get;
+
+    axum::Router::new()
+        .route("/proposals", get(list_proposals))
+        .route("/proposals/search", get(search_proposals))
+        .route("/proposals/{id}", get(get_proposal))
+        .route("/proposals/{id}/votes", get(get_proposal_votes))
+        .route("/voters/{address}/votes", get(get_voter_votes))
+        .route("/events", axum::routing::post(ingest_event))
+        .route("/openapi.json", get(openapi_json))
+        .with_state(state)
 }

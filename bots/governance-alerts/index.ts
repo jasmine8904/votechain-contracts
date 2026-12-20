@@ -21,14 +21,20 @@
  *
  * Environment:
  *   DISCORD_WEBHOOK_URL   (optional) Discord webhook URL — store as a secret
+ *   SLACK_WEBHOOK_URL     (optional) Slack incoming webhook URL — store as a secret
  *   TELEGRAM_BOT_TOKEN    (optional) Telegram Bot API token from @BotFather
  *   TELEGRAM_CHAT_ID      (optional) Telegram chat/channel ID to send alerts to
  *   API_URL               Backend base URL (default http://localhost:3001)
  *   FRONTEND_URL          Frontend base URL for deep links (default http://localhost:3000)
  *   POLL_INTERVAL_MS      Poll interval in ms (default 30000)
+ *   SUBSCRIPTIONS_FILE    (optional) Path to the JSON subscription store
  *
- * At least one notification channel (Discord or Telegram) must be configured.
+ * At least one notification channel (Discord, Slack or Telegram) must be
+ * configured.
  */
+
+import * as fs from "fs";
+import * as path from "path";
 
 interface Proposal {
   id: number | string;
@@ -36,17 +42,23 @@ interface Proposal {
   state?: string;
   status?: string;
   executed?: boolean;
+  tags?: string[];
+  votes?: number;
+  voteCount?: number;
 }
 
 // ── Channel configuration ───────────────────────────────────────────────────
 
 const DISCORD_WEBHOOK = process.env.DISCORD_WEBHOOK_URL;
+const SLACK_WEBHOOK = process.env.SLACK_WEBHOOK_URL;
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 
 const API_URL = (process.env.API_URL ?? "http://localhost:3001").replace(/\/$/, "");
 const FRONTEND_URL = (process.env.FRONTEND_URL ?? "http://localhost:3000").replace(/\/$/, "");
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? 30000);
+const SUBSCRIPTIONS_FILE =
+  process.env.SUBSCRIPTIONS_FILE ?? path.join(__dirname, "subscriptions.json");
 
 const FINAL_STATES = new Set([
   "passed",
@@ -58,9 +70,14 @@ const FINAL_STATES = new Set([
   "expired",
 ]);
 
-type EventKind = "ProposalCreated" | "ProposalFinalised" | "ProposalExecuted";
+type EventKind =
+  | "ProposalCreated"
+  | "ProposalVoted"
+  | "ProposalFinalised"
+  | "ProposalExecuted";
 
 const seen = new Map<string, string>();
+const seenVotes = new Map<string, number>();
 let initialised = false;
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -70,9 +87,160 @@ function stateOf(p: Proposal): string {
   return String(p.state ?? p.status ?? "active").toLowerCase();
 }
 
+function voteCountOf(p: Proposal): number {
+  const n = p.votes ?? p.voteCount ?? 0;
+  return typeof n === "number" && Number.isFinite(n) ? n : 0;
+}
+
+function tagsOf(p: Proposal): string[] {
+  if (!Array.isArray(p.tags)) return [];
+  return p.tags.map((t) => String(t).toLowerCase());
+}
+
 /** Whether at least one notification channel is configured. */
 function hasChannel(): boolean {
-  return Boolean(DISCORD_WEBHOOK) || Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID);
+  return (
+    Boolean(DISCORD_WEBHOOK) ||
+    Boolean(SLACK_WEBHOOK) ||
+    Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID)
+  );
+}
+
+// ── Subscription store ─────────────────────────────────────────────────────
+
+export interface Subscription {
+  /** Stable identifier for the subscriber (e.g. Discord/Slack user ID). */
+  userId: string;
+  /** Delivery channel for this subscriber. */
+  channel: "discord" | "slack" | "telegram";
+  /** Proposal IDs the subscriber follows. */
+  proposals: string[];
+  /** Tags the subscriber follows (lower-cased). */
+  tags: string[];
+  /** Explicit per-user opt-in; notifications are only sent when true. */
+  optedIn: boolean;
+}
+
+const subscriptions = new Map<string, Subscription>();
+
+function subKey(userId: string, channel: Subscription["channel"]): string {
+  return `${channel}:${userId}`;
+}
+
+function loadSubscriptions(): void {
+  try {
+    if (!fs.existsSync(SUBSCRIPTIONS_FILE)) return;
+    const raw = fs.readFileSync(SUBSCRIPTIONS_FILE, "utf8");
+    const parsed = JSON.parse(raw) as Subscription[];
+    if (!Array.isArray(parsed)) return;
+    for (const s of parsed) {
+      if (!s || typeof s.userId !== "string" || !s.channel) continue;
+      subscriptions.set(subKey(s.userId, s.channel), {
+        userId: s.userId,
+        channel: s.channel,
+        proposals: Array.isArray(s.proposals) ? s.proposals.map(String) : [],
+        tags: Array.isArray(s.tags) ? s.tags.map((t) => String(t).toLowerCase()) : [],
+        optedIn: Boolean(s.optedIn),
+      });
+    }
+  } catch (err) {
+    console.error("Failed to load subscriptions:", err);
+  }
+}
+
+function saveSubscriptions(): void {
+  try {
+    fs.mkdirSync(path.dirname(SUBSCRIPTIONS_FILE), { recursive: true });
+    fs.writeFileSync(
+      SUBSCRIPTIONS_FILE,
+      JSON.stringify([...subscriptions.values()], null, 2),
+    );
+  } catch (err) {
+    console.error("Failed to save subscriptions:", err);
+  }
+}
+
+function getOrCreate(userId: string, channel: Subscription["channel"]): Subscription {
+  const key = subKey(userId, channel);
+  let sub = subscriptions.get(key);
+  if (!sub) {
+    sub = { userId, channel, proposals: [], tags: [], optedIn: false };
+    subscriptions.set(key, sub);
+  }
+  return sub;
+}
+
+/** Subscribes a user to a proposal ID and/or tag. Does not opt them in. */
+export function subscribe(
+  userId: string,
+  channel: Subscription["channel"],
+  target: { proposalId?: string | number; tag?: string },
+): Subscription {
+  const sub = getOrCreate(userId, channel);
+  if (target.proposalId !== undefined) {
+    const id = String(target.proposalId);
+    if (!sub.proposals.includes(id)) sub.proposals.push(id);
+  }
+  if (target.tag !== undefined) {
+    const tag = target.tag.toLowerCase();
+    if (!sub.tags.includes(tag)) sub.tags.push(tag);
+  }
+  saveSubscriptions();
+  return sub;
+}
+
+/** Removes a proposal ID and/or tag subscription for a user. */
+export function unsubscribe(
+  userId: string,
+  channel: Subscription["channel"],
+  target: { proposalId?: string | number; tag?: string },
+): Subscription | undefined {
+  const sub = subscriptions.get(subKey(userId, channel));
+  if (!sub) return undefined;
+  if (target.proposalId !== undefined) {
+    const id = String(target.proposalId);
+    sub.proposals = sub.proposals.filter((p) => p !== id);
+  }
+  if (target.tag !== undefined) {
+    const tag = target.tag.toLowerCase();
+    sub.tags = sub.tags.filter((t) => t !== tag);
+  }
+  saveSubscriptions();
+  return sub;
+}
+
+/** Explicitly opts a user in to receiving notifications. */
+export function optIn(userId: string, channel: Subscription["channel"]): Subscription {
+  const sub = getOrCreate(userId, channel);
+  sub.optedIn = true;
+  saveSubscriptions();
+  return sub;
+}
+
+/** Explicitly opts a user out of receiving notifications. */
+export function optOut(userId: string, channel: Subscription["channel"]): Subscription {
+  const sub = getOrCreate(userId, channel);
+  sub.optedIn = false;
+  saveSubscriptions();
+  return sub;
+}
+
+/** Returns all stored subscriptions (for inspection/testing). */
+export function listSubscriptions(): Subscription[] {
+  return [...subscriptions.values()];
+}
+
+/** Whether a subscription matches the given proposal. */
+export function matchesProposal(sub: Subscription, p: Proposal): boolean {
+  if (!sub.optedIn) return false;
+  if (sub.proposals.includes(String(p.id))) return true;
+  const tags = tagsOf(p);
+  return sub.tags.some((t) => tags.includes(t));
+}
+
+/** Returns opted-in subscriptions that should receive an event for `p`. */
+export function matchingSubscribers(p: Proposal): Subscription[] {
+  return [...subscriptions.values()].filter((s) => matchesProposal(s, p));
 }
 
 // ── Message formatters ─────────────────────────────────────────────────────
@@ -86,6 +254,7 @@ export function formatDiscordMessage(kind: EventKind, p: Proposal): string {
   const link = `${FRONTEND_URL}/proposals/${p.id}`;
   const headline: Record<EventKind, string> = {
     ProposalCreated: "🗳️ **New proposal created**",
+    ProposalVoted: "📊 **New vote on proposal**",
     ProposalFinalised: "✅ **Proposal finalised**",
     ProposalExecuted: "🚀 **Proposal executed**",
   };
@@ -94,6 +263,26 @@ export function formatDiscordMessage(kind: EventKind, p: Proposal): string {
     `**#${p.id}** — ${title}`,
     `State: \`${stateOf(p)}\``,
     link,
+  ].join("\n");
+}
+
+/**
+ * Formats a message for Slack using Slack mrkdwn (`*bold*`, `<url|text>`).
+ */
+export function formatSlackMessage(kind: EventKind, p: Proposal): string {
+  const title = p.title ?? "(untitled)";
+  const link = `${FRONTEND_URL}/proposals/${p.id}`;
+  const headline: Record<EventKind, string> = {
+    ProposalCreated: "🗳️ *New proposal created*",
+    ProposalVoted: "📊 *New vote on proposal*",
+    ProposalFinalised: "✅ *Proposal finalised*",
+    ProposalExecuted: "🚀 *Proposal executed*",
+  };
+  return [
+    headline[kind],
+    `*#${p.id}* — ${title}`,
+    `State: \`${stateOf(p)}\``,
+    `<${link}|View proposal>`,
   ].join("\n");
 }
 
@@ -119,6 +308,7 @@ export function formatTelegramMessage(kind: EventKind, p: Proposal): string {
   const state = stateOf(p);
   const headline: Record<EventKind, string> = {
     ProposalCreated: "🗳️ *New proposal created*",
+    ProposalVoted: "📊 *New vote on proposal*",
     ProposalFinalised: "✅ *Proposal finalised*",
     ProposalExecuted: "🚀 *Proposal executed*",
   };
@@ -142,6 +332,18 @@ async function postDiscord(content: string): Promise<void> {
   });
   if (!res.ok)
     console.error(`Discord webhook failed: ${res.status} ${await res.text()}`);
+}
+
+/** Posts a message to Slack via an incoming webhook. */
+async function postSlack(content: string): Promise<void> {
+  if (!SLACK_WEBHOOK) return;
+  const res = await fetch(SLACK_WEBHOOK, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text: content }),
+  });
+  if (!res.ok)
+    console.error(`Slack webhook failed: ${res.status} ${await res.text()}`);
 }
 
 /** Posts a message to a Telegram chat via the Bot API sendMessage endpoint. */
@@ -179,7 +381,35 @@ async function notify(kind: EventKind, p: Proposal): Promise<void> {
   if (DISCORD_WEBHOOK) {
     tasks.push(postDiscord(formatDiscordMessage(kind, p)));
   }
+  if (SLACK_WEBHOOK) {
+    tasks.push(postSlack(formatSlackMessage(kind, p)));
+  }
   if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) {
+    tasks.push(postTelegram(formatTelegramMessage(kind, p)));
+  }
+
+  await Promise.allSettled(tasks);
+}
+
+/**
+ * Dispatches an event to opted-in subscribers whose proposal ID or tag
+ * matches.  Subscribers are grouped by channel so a single webhook post can
+ * serve all matching subscribers on that channel.
+ */
+async function notifySubscribers(kind: EventKind, p: Proposal): Promise<void> {
+  const matches = matchingSubscribers(p);
+  if (matches.length === 0) return;
+
+  const channels = new Set(matches.map((s) => s.channel));
+  const tasks: Promise<void>[] = [];
+
+  if (channels.has("discord") && DISCORD_WEBHOOK) {
+    tasks.push(postDiscord(formatDiscordMessage(kind, p)));
+  }
+  if (channels.has("slack") && SLACK_WEBHOOK) {
+    tasks.push(postSlack(formatSlackMessage(kind, p)));
+  }
+  if (channels.has("telegram") && TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) {
     tasks.push(postTelegram(formatTelegramMessage(kind, p)));
   }
 
@@ -205,28 +435,60 @@ export async function tick(): Promise<void> {
     const key = String(p.id);
     const state = stateOf(p);
     const prev = seen.get(key);
+    const votes = voteCountOf(p);
+    const prevVotes = seenVotes.get(key);
     seen.set(key, state);
+    seenVotes.set(key, votes);
+
     // First poll seeds the cache so existing proposals are not re-announced.
-    if (!initialised || prev === state) continue;
-    if (prev === undefined) await notify("ProposalCreated", p);
-    else if (state === "executed") await notify("ProposalExecuted", p);
-    else if (FINAL_STATES.has(state)) await notify("ProposalFinalised", p);
+    if (!initialised) continue;
+
+    if (prev === undefined) {
+      await notify("ProposalCreated", p);
+      await notifySubscribers("ProposalCreated", p);
+      continue;
+    }
+
+    if (prevVotes !== undefined && votes > prevVotes) {
+      await notify("ProposalVoted", p);
+      await notifySubscribers("ProposalVoted", p);
+    }
+
+    if (prev === state) continue;
+    if (state === "executed") {
+      await notify("ProposalExecuted", p);
+      await notifySubscribers("ProposalExecuted", p);
+    } else if (FINAL_STATES.has(state)) {
+      await notify("ProposalFinalised", p);
+      await notifySubscribers("ProposalFinalised", p);
+    }
   }
   initialised = true;
+}
+
+/** Clears in-memory poll state and subscriptions (for tests). */
+export function resetForTesting(): void {
+  seen.clear();
+  seenVotes.clear();
+  initialised = false;
+  subscriptions.clear();
 }
 
 // ── Entry point ────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
+  loadSubscriptions();
+
   if (!hasChannel()) {
     console.error(
-      "No notification channel configured. Set DISCORD_WEBHOOK_URL and/or TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID.",
+      "No notification channel configured. Set DISCORD_WEBHOOK_URL, SLACK_WEBHOOK_URL and/or TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID.",
     );
     process.exit(1);
   }
 
   const channels: string[] = [];
   if (DISCORD_WEBHOOK) channels.push("Discord");
+  if (SLACK_WEBHOOK) channels.push("Slack");
   if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) channels.push("Telegram");
 
   console.log(

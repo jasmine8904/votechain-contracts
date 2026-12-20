@@ -36,6 +36,8 @@ import apiKeysRoutes from "./routes/apiKeys";
 import adminAuditLogRoutes from "./routes/adminAuditLog";
 import adminTokenRoutes from "./routes/adminToken";
 import cspReportRoutes from "./routes/cspReport";
+import commentRoutes from "./routes/comments";
+import searchRoutes from "./routes/search";
 import {
   notFoundHandler,
   globalErrorHandler,
@@ -155,6 +157,11 @@ app.use("/api/leaderboard", leaderboardRoutes);
 app.use("/api", apiKeysRoutes);
 app.use("/api", adminAuditLogRoutes);
 app.use("/api", adminTokenRoutes);
+// Proposal discussion threads (#689) — comment routes apply admin auth
+// internally to their moderation endpoints.
+app.use("/api", commentRoutes);
+// Proposal search (#692) — queries the indexer search index.
+app.use("/api", searchRoutes);
 
 // Catch unmatched routes — must come after all real route registrations.
 app.use(notFoundHandler);

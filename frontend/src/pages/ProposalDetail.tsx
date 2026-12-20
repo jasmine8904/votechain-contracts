@@ -12,13 +12,252 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import QuorumProgressBar from "../components/QuorumProgressBar";
 import { useProposals } from "../context/ProposalContext";
 import { decodeFullDescriptionCid, fetchFromIpfs } from "../utils/ipfs";
 import { sanitizeText } from "../utils/sanitize";
+
+interface ProposalComment {
+  id: string;
+  proposalId: string;
+  parentId: string | null;
+  author: string;
+  body: string;
+  cid: string;
+  createdAt: string;
+  hidden?: boolean;
+  flagged?: boolean;
+}
+
+interface CommentNode extends ProposalComment {
+  children: CommentNode[];
+}
+
+/** Builds a nested tree from a flat list of comments, preserving order. */
+function buildCommentTree(comments: ProposalComment[]): CommentNode[] {
+  const nodes = new Map<string, CommentNode>();
+  comments.forEach((c) => nodes.set(c.id, { ...c, children: [] }));
+  const roots: CommentNode[] = [];
+  nodes.forEach((node) => {
+    const parent = node.parentId ? nodes.get(node.parentId) : undefined;
+    if (parent) parent.children.push(node);
+    else roots.push(node);
+  });
+  return roots;
+}
+
+async function fetchComments(proposalId: string): Promise<ProposalComment[]> {
+  const res = await fetch(`/api/proposals/${encodeURIComponent(proposalId)}/comments`);
+  if (!res.ok) throw new Error(`Failed to load comments (${res.status})`);
+  const data = (await res.json()) as unknown;
+  return Array.isArray(data) ? (data as ProposalComment[]) : [];
+}
+
+async function postComment(
+  proposalId: string,
+  body: string,
+  parentId: string | null,
+): Promise<ProposalComment> {
+  const res = await fetch(`/api/proposals/${encodeURIComponent(proposalId)}/comments`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ body, parentId }),
+  });
+  if (!res.ok) throw new Error(`Failed to post comment (${res.status})`);
+  return (await res.json()) as ProposalComment;
+}
+
+async function moderateComment(
+  proposalId: string,
+  commentId: string,
+  action: "hide" | "flag",
+): Promise<void> {
+  const res = await fetch(
+    `/api/proposals/${encodeURIComponent(proposalId)}/comments/${encodeURIComponent(commentId)}/${action}`,
+    { method: "POST" },
+  );
+  if (!res.ok) throw new Error(`Failed to ${action} comment (${res.status})`);
+}
+
+function CommentItem({
+  node,
+  isAdmin,
+  onReply,
+  onModerate,
+}: {
+  node: CommentNode;
+  isAdmin: boolean;
+  onReply: (parentId: string) => void;
+  onModerate: (commentId: string, action: "hide" | "flag") => void;
+}) {
+  return (
+    <li className="comment-item" data-comment-id={node.id}>
+      <div className="comment-meta">
+        <span className="comment-author">{sanitizeText(node.author)}</span>
+        <span className="comment-date">{sanitizeText(node.createdAt)}</span>
+        {node.flagged && <span className="comment-badge">Flagged</span>}
+      </div>
+      {node.hidden ? (
+        <p className="comment-hidden">This comment has been hidden by a moderator.</p>
+      ) : (
+        <p className="comment-body">{sanitizeText(node.body)}</p>
+      )}
+      <div className="comment-actions">
+        <button type="button" onClick={() => onReply(node.id)}>
+          Reply
+        </button>
+        {isAdmin && (
+          <>
+            <button type="button" onClick={() => onModerate(node.id, "hide")}>
+              {node.hidden ? "Unhide" : "Hide"}
+            </button>
+            <button type="button" onClick={() => onModerate(node.id, "flag")}>
+              {node.flagged ? "Unflag" : "Flag"}
+            </button>
+          </>
+        )}
+      </div>
+      {node.children.length > 0 && (
+        <ul className="comment-children">
+          {node.children.map((child) => (
+            <CommentItem
+              key={child.id}
+              node={child}
+              isAdmin={isAdmin}
+              onReply={onReply}
+              onModerate={onModerate}
+            />
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+function ProposalDiscussion({
+  proposalId,
+  isAdmin,
+}: {
+  proposalId: string;
+  isAdmin: boolean;
+}) {
+  const [comments, setComments] = useState<ProposalComment[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [body, setBody] = useState("");
+  const [replyTo, setReplyTo] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const load = useCallback(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    fetchComments(proposalId)
+      .then((list) => {
+        if (!cancelled) setComments(list);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to load comments.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [proposalId]);
+
+  useEffect(() => load(), [load]);
+
+  const tree = useMemo(() => buildCommentTree(comments), [comments]);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const trimmed = body.trim();
+    if (!trimmed) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const created = await postComment(proposalId, trimmed, replyTo);
+      setComments((prev) => [...prev, created]);
+      setBody("");
+      setReplyTo(null);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to post comment.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleModerate(commentId: string, action: "hide" | "flag") {
+    setError(null);
+    try {
+      await moderateComment(proposalId, commentId, action);
+      setComments((prev) =>
+        prev.map((c) =>
+          c.id === commentId
+            ? action === "hide"
+              ? { ...c, hidden: !c.hidden }
+              : { ...c, flagged: !c.flagged }
+            : c,
+        ),
+      );
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : `Failed to ${action} comment.`);
+    }
+  }
+
+  return (
+    <section className="proposal-discussion" aria-label="Discussion">
+      <h2>Discussion</h2>
+      {loading && <p role="status">Loading comments…</p>}
+      {!loading && error && (
+        <p role="alert" className="error-state">
+          {sanitizeText(error)}
+        </p>
+      )}
+      {!loading && tree.length === 0 && <p>No comments yet.</p>}
+      {!loading && tree.length > 0 && (
+        <ul className="comment-list">
+          {tree.map((node) => (
+            <CommentItem
+              key={node.id}
+              node={node}
+              isAdmin={isAdmin}
+              onReply={(parentId) => setReplyTo(parentId)}
+              onModerate={handleModerate}
+            />
+          ))}
+        </ul>
+      )}
+      <form className="comment-form" onSubmit={handleSubmit}>
+        {replyTo && (
+          <p className="comment-reply-indicator">
+            Replying to comment {sanitizeText(replyTo)}{" "}
+            <button type="button" onClick={() => setReplyTo(null)}>
+              Cancel
+            </button>
+          </p>
+        )}
+        <textarea
+          value={body}
+          onChange={(e) => setBody(e.target.value)}
+          placeholder="Write a comment…"
+          aria-label="Comment body"
+          rows={3}
+        />
+        <button type="submit" disabled={submitting || !body.trim()}>
+          {submitting ? "Posting…" : "Post Comment"}
+        </button>
+      </form>
+    </section>
+  );
+}
 
 /**
  * Renders a proposal's description, resolving the full text from IPFS when
@@ -79,6 +318,11 @@ export default function ProposalDetail() {
   const { id } = useParams<{ id: string }>();
   const { proposals } = useProposals();
   const proposal = proposals?.find((p) => String(p.id) === id);
+  const isAdmin = Boolean(
+    (proposal as { isAdmin?: boolean } | undefined)?.isAdmin ??
+      (typeof window !== "undefined" &&
+        window.localStorage?.getItem("votechain.isAdmin") === "true"),
+  );
 
   return (
     <>
@@ -90,6 +334,7 @@ export default function ProposalDetail() {
       <a href={`/api/proposals/${id}/votes.csv`} download>
         Export Votes as CSV
       </a>
+      {id && <ProposalDiscussion proposalId={id} isAdmin={isAdmin} />}
     </>
   );
 }

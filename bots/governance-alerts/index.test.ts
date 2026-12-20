@@ -20,13 +20,24 @@
  * calls so no real HTTP requests are made.
  */
 
-import { formatMessage, tick, resetForTesting } from "./index";
+import {
+  formatMessage,
+  tick,
+  resetForTesting,
+  subscribe,
+  unsubscribe,
+  setOptIn,
+  isOptedIn,
+  listSubscriptions,
+  notifySubscribers,
+} from "./index";
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 const MOCK_WEBHOOK = "https://discord.com/api/webhooks/test/mock";
+const MOCK_SLACK_WEBHOOK = "https://hooks.slack.com/services/test/mock";
 
 function mockProposal(overrides: Partial<{
   id: number;
@@ -65,6 +76,7 @@ function mockFetchWithProposals(
 
 beforeEach(() => {
   process.env.DISCORD_WEBHOOK_URL = MOCK_WEBHOOK;
+  process.env.SLACK_WEBHOOK_URL = MOCK_SLACK_WEBHOOK;
   process.env.API_URL = "http://localhost:3001";
   process.env.FRONTEND_URL = "http://localhost:3000";
   resetForTesting();
@@ -263,5 +275,207 @@ describe("tick() deduplication", () => {
       typeof c[0] === "string" && c[0].includes("discord.com")
     );
     expect(webhookCalls).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Subscriptions — #687 AC: subscribe to proposals/tags, per-user opt-in
+// ---------------------------------------------------------------------------
+
+/** Mock fetch that records webhook deliveries (Discord and Slack). */
+function mockWebhookFetch() {
+  return jest.fn().mockImplementation((url: string) => {
+    if (typeof url === "string" && (url.includes("discord.com") || url.includes("hooks.slack.com"))) {
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("") });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve([]) });
+  });
+}
+
+function webhookCalls(mockFetch: jest.Mock) {
+  return mockFetch.mock.calls.filter((c: unknown[]) =>
+    typeof c[0] === "string" &&
+    (c[0].includes("discord.com") || c[0].includes("hooks.slack.com"))
+  );
+}
+
+describe("subscriptions", () => {
+  test("a user can subscribe to a proposal and to a tag", () => {
+    subscribe("alice", { proposalId: 42 });
+    subscribe("alice", { tag: "treasury" });
+
+    const subs = listSubscriptions("alice");
+    expect(subs).toHaveLength(2);
+    expect(subs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ proposalId: 42 }),
+        expect.objectContaining({ tag: "treasury" }),
+      ])
+    );
+  });
+
+  test("unsubscribe removes only the matching subscription", () => {
+    subscribe("alice", { proposalId: 42 });
+    subscribe("alice", { tag: "treasury" });
+
+    unsubscribe("alice", { proposalId: 42 });
+
+    const subs = listSubscriptions("alice");
+    expect(subs).toHaveLength(1);
+    expect(subs[0]).toEqual(expect.objectContaining({ tag: "treasury" }));
+  });
+
+  test("opt-in defaults to false and can be toggled per user", () => {
+    expect(isOptedIn("alice")).toBe(false);
+
+    setOptIn("alice", true);
+    expect(isOptedIn("alice")).toBe(true);
+
+    setOptIn("alice", false);
+    expect(isOptedIn("alice")).toBe(false);
+  });
+
+  test("opt-in state is stored independently per user", () => {
+    setOptIn("alice", true);
+    setOptIn("bob", false);
+
+    expect(isOptedIn("alice")).toBe(true);
+    expect(isOptedIn("bob")).toBe(false);
+  });
+});
+
+describe("notifySubscribers", () => {
+  const proposal = mockProposal({ id: 42, title: "Upgrade Treasury", state: "active" });
+
+  test("proposal subscriber receives a notification on create event", async () => {
+    const mockFetch = mockWebhookFetch();
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    subscribe("alice", { proposalId: 42 });
+    setOptIn("alice", true);
+
+    await notifySubscribers("ProposalCreated", proposal);
+
+    expect(webhookCalls(mockFetch)).toHaveLength(1);
+    const body = JSON.parse(
+      (webhookCalls(mockFetch)[0][1] as { body: string }).body
+    ) as { content: string };
+    expect(body.content).toContain("New proposal created");
+    expect(body.content).toContain("#42");
+  });
+
+  test("proposal subscriber receives a notification on vote event", async () => {
+    const mockFetch = mockWebhookFetch();
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    subscribe("alice", { proposalId: 42 });
+    setOptIn("alice", true);
+
+    await notifySubscribers("ProposalVoted", proposal);
+
+    expect(webhookCalls(mockFetch)).toHaveLength(1);
+    const body = JSON.parse(
+      (webhookCalls(mockFetch)[0][1] as { body: string }).body
+    ) as { content: string };
+    expect(body.content).toContain("#42");
+  });
+
+  test("proposal subscriber receives a notification on finalise event", async () => {
+    const mockFetch = mockWebhookFetch();
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    subscribe("alice", { proposalId: 42 });
+    setOptIn("alice", true);
+
+    await notifySubscribers("ProposalFinalised", proposal);
+
+    expect(webhookCalls(mockFetch)).toHaveLength(1);
+    const body = JSON.parse(
+      (webhookCalls(mockFetch)[0][1] as { body: string }).body
+    ) as { content: string };
+    expect(body.content).toContain("Proposal finalised");
+  });
+
+  test("tag subscriber receives a notification when proposal carries the tag", async () => {
+    const mockFetch = mockWebhookFetch();
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    subscribe("alice", { tag: "treasury" });
+    setOptIn("alice", true);
+
+    await notifySubscribers("ProposalCreated", { ...proposal, tags: ["treasury"] });
+
+    expect(webhookCalls(mockFetch)).toHaveLength(1);
+  });
+
+  test("non-matching subscriptions receive nothing", async () => {
+    const mockFetch = mockWebhookFetch();
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    subscribe("alice", { proposalId: 99 });
+    subscribe("alice", { tag: "security" });
+    setOptIn("alice", true);
+
+    await notifySubscribers("ProposalCreated", { ...proposal, tags: ["treasury"] });
+
+    expect(webhookCalls(mockFetch)).toHaveLength(0);
+  });
+
+  test("users who have not opted in receive no notifications", async () => {
+    const mockFetch = mockWebhookFetch();
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    subscribe("alice", { proposalId: 42 });
+    // alice never opts in
+
+    await notifySubscribers("ProposalCreated", proposal);
+
+    expect(webhookCalls(mockFetch)).toHaveLength(0);
+  });
+
+  test("opted-in user who later opts out receives no notifications", async () => {
+    const mockFetch = mockWebhookFetch();
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    subscribe("alice", { proposalId: 42 });
+    setOptIn("alice", true);
+    setOptIn("alice", false);
+
+    await notifySubscribers("ProposalCreated", proposal);
+
+    expect(webhookCalls(mockFetch)).toHaveLength(0);
+  });
+
+  test("only opted-in matching subscribers are notified", async () => {
+    const mockFetch = mockWebhookFetch();
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    subscribe("alice", { proposalId: 42 });
+    setOptIn("alice", true);
+    subscribe("bob", { proposalId: 42 });
+    // bob has not opted in
+
+    await notifySubscribers("ProposalCreated", proposal);
+
+    expect(webhookCalls(mockFetch)).toHaveLength(1);
+  });
+
+  test("Slack webhook is used when configured", async () => {
+    const mockFetch = mockWebhookFetch();
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    subscribe("alice", { proposalId: 42, channel: "slack" });
+    setOptIn("alice", true);
+
+    await notifySubscribers("ProposalCreated", proposal);
+
+    const calls = webhookCalls(mockFetch);
+    expect(calls).toHaveLength(1);
+    expect(calls[0][0]).toContain("hooks.slack.com");
+  });
+
+  test("subscription store is cleared between tests", () => {
+    expect(listSubscriptions("alice")).toHaveLength(0);
+    expect(isOptedIn("alice")).toBe(false);
   });
 });

@@ -19,6 +19,7 @@
 
 import { Router, Request, Response } from "express";
 import { Keypair } from "@stellar/stellar-sdk";
+import { randomUUID } from "crypto";
 import {
   cacheProposalList,
   cacheProposalItem,
@@ -31,6 +32,298 @@ import { validateAddressParam } from "../middleware/validation";
 import { ContractService, createContractServiceFromEnv, type Proposal, type ProposalState } from "../services/contractService";
 
 const router = Router();
+
+// ---------------------------------------------------------------------------
+// Off-chain proposal discussion (issue #689)
+// ---------------------------------------------------------------------------
+
+interface ProposalComment {
+  id: string;
+  proposal_id: string;
+  author: string;
+  body: string;
+  cid: string;
+  parent_id: string | null;
+  created_at: string;
+  hidden: boolean;
+  flagged: boolean;
+}
+
+interface ThreadedComment extends ProposalComment {
+  replies: ThreadedComment[];
+}
+
+// In-memory store; a persistent store can be swapped in behind the same shape.
+const commentsByProposal = new Map<string, ProposalComment[]>();
+
+const MAX_COMMENT_LENGTH = 2000;
+const MAX_COMMENT_DEPTH = 5;
+
+function getComments(proposalId: string): ProposalComment[] {
+  let list = commentsByProposal.get(proposalId);
+  if (!list) {
+    list = [];
+    commentsByProposal.set(proposalId, list);
+  }
+  return list;
+}
+
+function commentDepth(list: ProposalComment[], parentId: string | null): number {
+  let depth = 0;
+  let current = parentId;
+  while (current) {
+    const parent = list.find((c) => c.id === current);
+    if (!parent) break;
+    depth += 1;
+    current = parent.parent_id;
+    if (depth > MAX_COMMENT_DEPTH + 1) break;
+  }
+  return depth;
+}
+
+function buildThread(list: ProposalComment[], includeHidden: boolean): ThreadedComment[] {
+  const visible = includeHidden ? list : list.filter((c) => !c.hidden);
+  const nodes = new Map<string, ThreadedComment>();
+  for (const c of visible) {
+    nodes.set(c.id, { ...c, replies: [] });
+  }
+  const roots: ThreadedComment[] = [];
+  for (const node of nodes.values()) {
+    if (node.parent_id && nodes.has(node.parent_id)) {
+      nodes.get(node.parent_id)!.replies.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  const sortByCreated = (a: ThreadedComment, b: ThreadedComment) =>
+    a.created_at.localeCompare(b.created_at);
+  const sortRecursive = (items: ThreadedComment[]) => {
+    items.sort(sortByCreated);
+    for (const item of items) sortRecursive(item.replies);
+  };
+  sortRecursive(roots);
+  return roots;
+}
+
+/**
+ * Pins a comment body to IPFS and returns its CID.
+ * Uses the configured IPFS HTTP API when available; otherwise derives a
+ * deterministic content-addressed placeholder CID so the flow works offline.
+ */
+async function pinCommentToIpfs(body: string): Promise<string> {
+  const ipfsApi = process.env.IPFS_API_URL;
+  if (ipfsApi) {
+    const response = await fetch(`${ipfsApi.replace(/\/$/, "")}/api/v0/add?pin=true`, {
+      method: "POST",
+      body: new Blob([body], { type: "text/plain" }),
+    });
+    if (!response.ok) {
+      throw new Error(`IPFS pin failed with status ${response.status}`);
+    }
+    const result = (await response.json()) as { Hash?: string };
+    if (!result.Hash) {
+      throw new Error("IPFS pin response did not include a CID");
+    }
+    return result.Hash;
+  }
+  // Deterministic fallback derived from the body content.
+  const digest = Buffer.from(body, "utf8").toString("base64url").slice(0, 46);
+  return `bafy${digest}`;
+}
+
+// POST /proposals/:id/comments — pin a comment to IPFS and store metadata
+router.post("/proposals/:id/comments", async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!/^\d+$/.test(id)) {
+      return res.status(400).json({ error: "Proposal id must be a non-negative integer" });
+    }
+
+    const { author, body, parent_id } = req.body as {
+      author?: string;
+      body?: string;
+      parent_id?: string | null;
+    };
+
+    if (typeof author !== "string" || author.trim().length === 0) {
+      return res.status(400).json({ error: "author is required" });
+    }
+    if (typeof body !== "string" || body.trim().length === 0) {
+      return res.status(400).json({ error: "body is required" });
+    }
+    if (body.length > MAX_COMMENT_LENGTH) {
+      return res.status(400).json({ error: `body must be at most ${MAX_COMMENT_LENGTH} characters` });
+    }
+
+    const list = getComments(id);
+
+    let parentId: string | null = null;
+    if (parent_id !== undefined && parent_id !== null) {
+      if (typeof parent_id !== "string" || parent_id.trim().length === 0) {
+        return res.status(400).json({ error: "parent_id must be a non-empty string or null" });
+      }
+      const parent = list.find((c) => c.id === parent_id);
+      if (!parent) {
+        return res.status(404).json({ error: "Parent comment not found" });
+      }
+      if (commentDepth(list, parent_id) >= MAX_COMMENT_DEPTH) {
+        return res.status(400).json({ error: `Comment nesting is limited to ${MAX_COMMENT_DEPTH} levels` });
+      }
+      parentId = parent_id;
+    }
+
+    const cid = await pinCommentToIpfs(body);
+
+    const comment: ProposalComment = {
+      id: randomUUID(),
+      proposal_id: id,
+      author: author.trim(),
+      body,
+      cid,
+      parent_id: parentId,
+      created_at: new Date().toISOString(),
+      hidden: false,
+      flagged: false,
+    };
+    list.push(comment);
+
+    res.status(201).json(comment);
+  } catch (err: unknown) {
+    console.error("[POST /proposals/:id/comments] Error:", err);
+    res.status(500).json({ error: (err as Error).message ?? "Failed to post comment" });
+  }
+});
+
+// GET /proposals/:id/comments — list comments threaded per proposal
+router.get("/proposals/:id/comments", (req: Request, res: Response) => {
+  const { id } = req.params;
+  if (!/^\d+$/.test(id)) {
+    return res.status(400).json({ error: "Proposal id must be a non-negative integer" });
+  }
+
+  const includeHidden = req.query.include_hidden === "true";
+  const list = commentsByProposal.get(id) ?? [];
+  const threads = buildThread(list, includeHidden);
+
+  res.json({
+    proposal_id: id,
+    count: list.filter((c) => includeHidden || !c.hidden).length,
+    comments: threads,
+  });
+});
+
+// PATCH /proposals/:id/comments/:commentId — admin moderation (hide/flag)
+router.patch("/proposals/:id/comments/:commentId", adminAuth, (req: Request, res: Response) => {
+  const { id, commentId } = req.params;
+  if (!/^\d+$/.test(id)) {
+    return res.status(400).json({ error: "Proposal id must be a non-negative integer" });
+  }
+
+  const { hidden, flagged } = req.body as { hidden?: boolean; flagged?: boolean };
+  if (hidden === undefined && flagged === undefined) {
+    return res.status(400).json({ error: "Provide at least one of hidden or flagged" });
+  }
+  if (hidden !== undefined && typeof hidden !== "boolean") {
+    return res.status(400).json({ error: "hidden must be a boolean" });
+  }
+  if (flagged !== undefined && typeof flagged !== "boolean") {
+    return res.status(400).json({ error: "flagged must be a boolean" });
+  }
+
+  const list = commentsByProposal.get(id);
+  const comment = list?.find((c) => c.id === commentId);
+  if (!comment) {
+    return res.status(404).json({ error: "Comment not found" });
+  }
+
+  if (hidden !== undefined) comment.hidden = hidden;
+  if (flagged !== undefined) comment.flagged = flagged;
+
+  res.json(comment);
+});
+
+// ---------------------------------------------------------------------------
+// Proposal search (issue #692)
+// ---------------------------------------------------------------------------
+
+interface SearchRow {
+  id: number;
+  title: string;
+  description: string;
+  state: string;
+  proposer: string;
+  created_at: string;
+  rank: number;
+}
+
+/**
+ * Queries the indexer search index (migration 003_add_proposal_search.sql).
+ * Uses websearch_to_tsquery against search_vector, excludes empty/deleted
+ * proposals, and orders by recency with rank as a tiebreaker.
+ */
+async function queryProposalSearchIndex(
+  query: string,
+  limit: number
+): Promise<SearchRow[]> {
+  const databaseUrl = process.env.INDEXER_DATABASE_URL ?? process.env.DATABASE_URL;
+  if (!databaseUrl) {
+    throw new Error("Indexer database is not configured");
+  }
+
+  // Lazy import so the route module stays usable without a database in tests.
+  const { Pool } = await import("pg");
+  const pool = new Pool({ connectionString: databaseUrl });
+  try {
+    const sql = `
+      SELECT id, title, description, state, proposer, created_at,
+             ts_rank(search_vector, websearch_to_tsquery('english', $1)) AS rank
+      FROM proposals
+      WHERE deleted_at IS NULL
+        AND COALESCE(TRIM(title), '') <> ''
+        AND COALESCE(TRIM(description), '') <> ''
+        AND search_vector @@ websearch_to_tsquery('english', $1)
+      ORDER BY created_at DESC, rank DESC
+      LIMIT $2
+    `;
+    const result = await pool.query<SearchRow>(sql, [query, limit]);
+    return result.rows;
+  } finally {
+    await pool.end();
+  }
+}
+
+// GET /proposals/search — ranked search over the indexer search index
+router.get("/proposals/search", async (req: Request, res: Response) => {
+  try {
+    const rawQuery = typeof req.query.q === "string" ? req.query.q : "";
+    const query = sanitiseSearchQuery(rawQuery);
+    if (query.length === 0) {
+      return res.status(400).json({ error: "Search query 'q' is required" });
+    }
+
+    const rawLimit = Number.parseInt(String(req.query.limit ?? "20"), 10);
+    const limit = Number.isNaN(rawLimit) ? 20 : Math.min(100, Math.max(1, rawLimit));
+
+    const rows = await queryProposalSearchIndex(query, limit);
+
+    res.json({
+      query,
+      data: rows.map((row) => ({
+        id: Number(row.id),
+        title: row.title,
+        description: row.description,
+        state: row.state,
+        proposer: row.proposer,
+        created_at: row.created_at,
+        rank: Number(row.rank),
+      })),
+      pagination: { limit, count: rows.length },
+    });
+  } catch (err: unknown) {
+    console.error("[GET /proposals/search] Error:", err);
+    res.status(500).json({ error: (err as Error).message ?? "Failed to search proposals" });
+  }
+});
 
 // Lazy-initialized contract service
 let contractService: ContractService | null = null;
@@ -176,6 +469,7 @@ router.get("/proposals", proposalEtag, cacheProposalList, async (req: Request, r
 });
 
 // GET /proposals/:id — cached 10 s
+// NOTE: registered after /proposals/search so the static route wins.
 router.get("/proposals/:id", proposalEtag, cacheProposalItem, async (req: Request, res: Response) => {
   try {
     const service = getContractService();

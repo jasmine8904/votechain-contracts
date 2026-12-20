@@ -31,6 +31,10 @@ use soroban_sdk::{symbol_short, Address, Env, String};
 /// | transfer_admin | `"admxfer"`   | —             | `(old_admin, new_admin): (Address, Address)` |
 /// | extend_voting | `"vextend"`    | `id: u64`     | `(old_end_time, new_end_time): (u64, u64)`   |
 /// | cast_vote (comment) | `"vcomment"` | `id: u64` | `(voter, comment_hash): (Address, String)`   |
+/// | extend_timelock | `"tlextend"` | `id: u64`     | `(old_execute_after, new_execute_after): (u64, u64)` |
+/// | register_template | `"tmplreg"` | —           | `(admin: Address, template_id: String)`      |
+/// | remove_template | `"tmplrm"`   | —             | `(admin: Address, template_id: String)`      |
+/// | create_from_template | `"tmplus"` | `proposal_id: u64` | `(proposer: Address, template_id: String)` |
 /// Emits an `init` event when the contract is initialised.
 ///
 /// Topics: `("init",)`  
@@ -189,14 +193,14 @@ pub fn timelock_updated(env: &Env, admin: &Address, old_duration: u64, new_durat
 
 /// Emits a `vcomment` event when a voter attaches an off-chain comment hash to their vote.
 ///
-/// Topics: `("vcomment", id)`
+/// Topics: `("vcomment", proposal_id)`
 /// Data: `(voter: Address, comment_hash: String)`
 ///
 /// Indexers/frontends can subscribe to this topic to resolve and display the
 /// linked off-chain comment (e.g. render an IPFS gateway link for the CID).
-pub fn vote_comment_attached(env: &Env, id: u64, voter: &Address, comment_hash: &String) {
+pub fn vote_comment_attached(env: &Env, proposal_id: u64, voter: &Address, comment_hash: &String) {
     env.events().publish(
-        (symbol_short!("vcomment"), id),
+        (symbol_short!("vcomment"), proposal_id),
         (voter.clone(), comment_hash.clone()),
     );
 }
