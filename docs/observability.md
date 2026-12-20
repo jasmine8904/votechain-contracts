@@ -1,7 +1,186 @@
 # Observability
 
-The VoteChain backend (`backend/`) exposes Prometheus metrics and ships with a
-local Prometheus + Grafana stack for development. (#66)
+This is the canonical logging and observability guide for VoteChain. It covers
+structured log formats, log rotation and retention, Prometheus metrics and
+alert rules, health probes, and how to correlate a single request id across
+services.
+
+> Previously this content was split between `docs/observability.md` and
+> `docs/logging.md`. `docs/logging.md` is now a stub that links here.
+
+## Structured logging
+
+The backend emits one JSON object per line (newline-delimited JSON) to stdout.
+The shape is defined by the request-tracing middleware in
+[`backend/src/middleware/requestTracing.ts`](../backend/src/middleware/requestTracing.ts):
+
+| Field | Type | Description |
+|---|---|---|
+| `timestamp` | string (ISO 8601) | Time the log record was created, e.g. `2024-05-01T12:34:56.789Z` |
+| `level` | string | One of `debug`, `info`, `warn`, `error` |
+| `message` | string | Human-readable message |
+| `request_id` | string | Correlation id for the request (see [Request id propagation](#request-id-propagation)) |
+| `error.stack` | string | Stack trace, present only on `error` records that carry an `Error` |
+
+Example record:
+
+```json
+{
+  "timestamp": "2024-05-01T12:34:56.789Z",
+  "level": "error",
+  "message": "Failed to fetch proposal",
+  "request_id": "3f2b1c9e-8a4d-4f6b-9c2e-1d7a5b3c9e01",
+  "error": {
+    "stack": "Error: connect ECONNREFUSED 127.0.0.1:6379\n    at TCPConnectWrap.afterConnect ..."
+  }
+}
+```
+
+`LOG_LEVEL` controls the minimum level that is emitted (`debug`/`info`/`warn`/`error`,
+default `info`).
+
+### Sensitive-field redaction
+
+The backend **must not** ship raw log lines that contain:
+
+- API keys or bearer tokens (request headers `Authorization`, `X-Api-Key`)
+- Admin secrets or private key material
+- Full wallet addresses in error traces where not necessary
+
+The existing `backend/src/middleware/` stack already omits these from
+structured log output. If you add a new logging call, ensure you redact by
+excluding the field or replacing the value with `[REDACTED]` before writing to
+`console.log` / the logger.
+
+**Never** log the raw value of `process.env.ADMIN_SECRET`,
+`process.env.API_KEY_*`, or any variable whose name contains `KEY`, `SECRET`,
+or `TOKEN`.
+
+## Log rotation and retention (#269)
+
+### Docker Compose log rotation
+
+All services in `docker-compose.yml` share a common `x-logging` YAML anchor
+that enforces the `json-file` driver with bounded rotation:
+
+```yaml
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"   # rotate when a log file reaches 50 MB
+    max-file: "5"     # keep at most 5 rotated files per container (≤ 250 MB total)
+```
+
+This means the maximum on-disk footprint per container is **250 MB**
+(5 × 50 MB). Older files are silently removed by the Docker daemon as new
+ones are created.
+
+Every service (`dev`, `backend`, `redis`, `stellar-node`, `prometheus`,
+`grafana`) references this anchor via `logging: *default-logging`, so the
+policy is applied uniformly.
+
+### Production log shipping
+
+For production deployments it is strongly recommended to ship logs to an
+external aggregator rather than relying solely on the `json-file` driver.
+The aggregator endpoint is configured via environment variables:
+
+| Variable | Description | Example |
+|---|---|---|
+| `LOG_AGGREGATOR_URL` | HTTP(S) endpoint of your log aggregator | `https://logs.example.com/ingest` |
+| `LOG_AGGREGATOR_TOKEN` | Bearer token / API key for authentication | *(set via secret manager)* |
+| `LOG_LEVEL` | Minimum log level forwarded (`debug`/`info`/`warn`/`error`) | `info` |
+
+Supported aggregators include **Loki** (via Grafana Alloy or Promtail),
+**Datadog**, **Elastic/OpenSearch**, and any service that accepts newline-
+delimited JSON over HTTP.
+
+To enable shipping at the Docker Compose level, replace (or supplement) the
+`json-file` driver with the vendor-provided log driver. Example for Loki:
+
+```yaml
+x-logging: &default-logging
+  driver: loki
+  options:
+    loki-url: "${LOG_AGGREGATOR_URL}"
+    loki-tenant-id: "votechain"
+    max-size: "50m"
+    max-file: "5"
+```
+
+## Request id propagation
+
+Every inbound HTTP request is assigned a correlation id by
+`backend/src/middleware/requestTracing.ts`:
+
+1. If the request carries an `X-Request-Id` header, that value is reused.
+   Otherwise a new UUID is generated.
+2. The id is stored in an `AsyncLocalStorage` context so that any log call
+   made while handling the request automatically includes `request_id`,
+   without threading it through every function signature.
+3. The id is echoed back on the response as the `X-Request-Id` header.
+4. Outbound calls to other VoteChain services (for example the `indexer`)
+   forward the same `X-Request-Id` header, so downstream services log the
+   same `request_id`.
+
+Because the id travels in a header, it can be correlated across the backend,
+the indexer, and any reverse proxy or gateway that preserves `X-Request-Id`.
+
+## Worked example: correlating a request id across services
+
+Suppose a client calls `GET /api/proposals/42` and the backend needs to fetch
+indexed data from the `indexer` service.
+
+**1. Client sends the request (optionally with its own id):**
+
+```http
+GET /api/proposals/42 HTTP/1.1
+Host: api.votechain.example
+X-Request-Id: 3f2b1c9e-8a4d-4f6b-9c2e-1d7a5b3c9e01
+```
+
+**2. Backend middleware** reuses `3f2b1c9e-8a4d-4f6b-9c2e-1d7a5b3c9e01`, stores
+it in `AsyncLocalStorage`, and echoes it on the response. The backend logs:
+
+```json
+{"timestamp":"2024-05-01T12:34:56.101Z","level":"info","message":"Incoming request","request_id":"3f2b1c9e-8a4d-4f6b-9c2e-1d7a5b3c9e01"}
+{"timestamp":"2024-05-01T12:34:56.120Z","level":"info","message":"Forwarding request to indexer","request_id":"3f2b1c9e-8a4d-4f6b-9c2e-1d7a5b3c9e01"}
+```
+
+**3. Backend calls the indexer**, forwarding the header:
+
+```http
+GET /proposals/42 HTTP/1.1
+Host: indexer:3002
+X-Request-Id: 3f2b1c9e-8a4d-4f6b-9c2e-1d7a5b3c9e01
+```
+
+**4. Indexer logs** the same `request_id`:
+
+```json
+{"timestamp":"2024-05-01T12:34:56.125Z","level":"info","message":"Fetching proposal from Postgres","request_id":"3f2b1c9e-8a4d-4f6b-9c2e-1d7a5b3c9e01"}
+```
+
+**5. Backend finishes** and logs the outcome:
+
+```json
+{"timestamp":"2024-05-01T12:34:56.140Z","level":"info","message":"Request completed","request_id":"3f2b1c9e-8a4d-4f6b-9c2e-1d7a5b3c9e01"}
+```
+
+**6. Correlate.** In your log aggregator, filter on the id:
+
+```
+{service=~"backend|indexer"} |= "3f2b1c9e-8a4d-4f6b-9c2e-1d7a5b3c9e01"
+```
+
+or, with `jq` over local Docker logs:
+
+```bash
+docker compose logs backend indexer | grep 3f2b1c9e-8a4d-4f6b-9c2e-1d7a5b3c9e01
+```
+
+All four records share the same `request_id`, giving a complete timeline of
+the request across services.
 
 ## Kubernetes health probes
 
@@ -121,72 +300,3 @@ here.
 - Grafana runs with anonymous viewer access and a default `admin/admin`
   password for local-dev convenience only; do not reuse this
   `docker-compose.yml` configuration as-is in a shared or public environment.
-
-## Log rotation and retention (#269)
-
-### Docker Compose log rotation
-
-All services in `docker-compose.yml` share a common `x-logging` YAML anchor
-that enforces the `json-file` driver with bounded rotation:
-
-```yaml
-x-logging: &default-logging
-  driver: json-file
-  options:
-    max-size: "50m"   # rotate when a log file reaches 50 MB
-    max-file: "5"     # keep at most 5 rotated files per container (≤ 250 MB total)
-```
-
-This means the maximum on-disk footprint per container is **250 MB**
-(5 × 50 MB).  Older files are silently removed by the Docker daemon as new
-ones are created.
-
-Every service (`dev`, `backend`, `redis`, `stellar-node`, `prometheus`,
-`grafana`) references this anchor via `logging: *default-logging`, so the
-policy is applied uniformly.
-
-### Production log shipping
-
-For production deployments it is strongly recommended to ship logs to an
-external aggregator rather than relying solely on the `json-file` driver.
-The aggregator endpoint is configured via environment variables:
-
-| Variable | Description | Example |
-|---|---|---|
-| `LOG_AGGREGATOR_URL` | HTTP(S) endpoint of your log aggregator | `https://logs.example.com/ingest` |
-| `LOG_AGGREGATOR_TOKEN` | Bearer token / API key for authentication | *(set via secret manager)* |
-| `LOG_LEVEL` | Minimum log level forwarded (`debug`/`info`/`warn`/`error`) | `info` |
-
-Supported aggregators include **Loki** (via Grafana Alloy or Promtail),
-**Datadog**, **Elastic/OpenSearch**, and any service that accepts newline-
-delimited JSON over HTTP.
-
-To enable shipping at the Docker Compose level, replace (or supplement) the
-`json-file` driver with the vendor-provided log driver.  Example for Loki:
-
-```yaml
-x-logging: &default-logging
-  driver: loki
-  options:
-    loki-url: "${LOG_AGGREGATOR_URL}"
-    loki-tenant-id: "votechain"
-    max-size: "50m"
-    max-file: "5"
-```
-
-### Sensitive-field redaction
-
-The backend **must not** ship raw log lines that contain:
-
-- API keys or bearer tokens (request headers `Authorization`, `X-Api-Key`)
-- Admin secrets or private key material
-- Full wallet addresses in error traces where not necessary
-
-The existing `backend/src/middleware/` stack already omits these from
-structured log output.  If you add a new logging call, ensure you redact
-by excluding the field or replacing the value with `[REDACTED]` before
-writing to `console.log` / the logger.
-
-**Never** log the raw value of `process.env.ADMIN_SECRET`,
-`process.env.API_KEY_*`, or any variable whose name contains `KEY`,
-`SECRET`, or `TOKEN`.

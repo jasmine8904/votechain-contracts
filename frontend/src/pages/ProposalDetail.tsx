@@ -17,8 +17,81 @@ import { useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import QuorumProgressBar from "../components/QuorumProgressBar";
 import { useProposals } from "../context/ProposalContext";
+import { useWallet } from "../context/WalletContext";
+import { getDelegation } from "../utils/contract";
 import { decodeFullDescriptionCid, fetchFromIpfs } from "../utils/ipfs";
 import { sanitizeText } from "../utils/sanitize";
+
+/**
+ * Surfaces the connected wallet's delegation state for this proposal (#678).
+ * When the wallet has delegated its voting power, direct voting is disabled
+ * and the voter is pointed at the delegation controls in VotingPanel.
+ */
+function DelegationNotice({ proposalId }: { proposalId: string | undefined }) {
+  const { t } = useTranslation();
+  const { address } = useWallet();
+  const [delegatee, setDelegatee] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!address || !proposalId) {
+      setDelegatee(null);
+      setError(null);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    getDelegation(address, proposalId)
+      .then((result) => {
+        if (!cancelled) setDelegatee(result ?? null);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to load delegation status.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [address, proposalId]);
+
+  if (!address) return null;
+  if (loading) {
+    return (
+      <p role="status" className="delegation-status">
+        {t("delegation.checkingStatus", "Checking delegation status…")}
+      </p>
+    );
+  }
+  if (error) {
+    return (
+      <p role="alert" className="error-state">
+        {sanitizeText(error)}
+      </p>
+    );
+  }
+  if (!delegatee) return null;
+
+  return (
+    <div role="status" className="delegation-notice" aria-live="polite">
+      <p>
+        {t("delegation.delegatedNotice", {
+          defaultValue:
+            "Your voting power is delegated to {{delegatee}}. Direct voting is unavailable while delegated.",
+          delegatee: sanitizeText(delegatee),
+        })}
+      </p>
+      <a href="#voting-panel-delegation">
+        {t("delegation.manage", "Manage delegation")}
+      </a>
+    </div>
+  );
+}
 
 /**
  * Renders a proposal's description, resolving the full text from IPFS when
@@ -83,6 +156,7 @@ export default function ProposalDetail() {
   return (
     <>
       <div>{t("proposal.title")}</div>
+      <DelegationNotice proposalId={id} />
       <ProposalDescription description={proposal?.description} />
       {proposal && (
         <QuorumProgressBar totalVotes={proposal.totalWeight} quorum={proposal.quorum} />

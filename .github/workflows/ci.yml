@@ -42,6 +42,15 @@ jobs:
       - name: Verify docs/errors.md documents every ContractError variant
         run: bash scripts/check-errors-doc.sh
 
+  schema-doc-check:
+    name: Indexer Schema Doc Drift
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Verify docs/indexer-schema.md matches migrations 001-004
+        # Static check only: does not require DATABASE_URL.
+        run: bash scripts/check-db-migrations.sh --check-schema-doc
+
   secret-scan:
     name: Secret Scanning (gitleaks)
     runs-on: ubuntu-latest

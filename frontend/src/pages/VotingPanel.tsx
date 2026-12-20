@@ -85,6 +85,68 @@ async function castVoteViaFreighter(
   return result.hash;
 }
 
+/**
+ * Delegate voting power to another address using the VoteChain SDK with Freighter.
+ * Invokes the governance contract's `set_delegation` method.
+ */
+async function setDelegationViaFreighter(
+  delegatee: string,
+  network: string
+): Promise<string> {
+  const freighter = getFreighter();
+  if (!freighter) throw new Error("Freighter extension not found.");
+
+  const rpcUrl = import.meta.env.VITE_SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org";
+  const contractId = import.meta.env.VITE_GOVERNANCE_CONTRACT_ID;
+  if (!contractId) throw new Error("Governance contract ID not configured (VITE_GOVERNANCE_CONTRACT_ID).");
+
+  const networkPassphrase = network === "testnet" ? Networks.TESTNET : Networks.PUBLIC;
+
+  const client = new VoteChainClient({
+    rpcUrl,
+    networkPassphrase,
+    contractId,
+  });
+  const signer = new FreighterSigner(freighter);
+
+  const delegator = await signer.publicKey();
+
+  const result = await client.setDelegation(signer, {
+    delegator,
+    delegatee,
+  });
+
+  return result.hash;
+}
+
+/**
+ * Revoke an existing delegation using the VoteChain SDK with Freighter.
+ * Invokes the governance contract's `undelegate` method.
+ */
+async function undelegateViaFreighter(network: string): Promise<string> {
+  const freighter = getFreighter();
+  if (!freighter) throw new Error("Freighter extension not found.");
+
+  const rpcUrl = import.meta.env.VITE_SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org";
+  const contractId = import.meta.env.VITE_GOVERNANCE_CONTRACT_ID;
+  if (!contractId) throw new Error("Governance contract ID not configured (VITE_GOVERNANCE_CONTRACT_ID).");
+
+  const networkPassphrase = network === "testnet" ? Networks.TESTNET : Networks.PUBLIC;
+
+  const client = new VoteChainClient({
+    rpcUrl,
+    networkPassphrase,
+    contractId,
+  });
+  const signer = new FreighterSigner(freighter);
+
+  const delegator = await signer.publicKey();
+
+  const result = await client.undelegate(signer, { delegator });
+
+  return result.hash;
+}
+
 // ---------------------------------------------------------------------------
 // Utility helpers
 // ---------------------------------------------------------------------------
@@ -187,11 +249,20 @@ interface ProposalCardProps {
   selectedChoice: VoteChoice | undefined;
   onVote: (choice: VoteChoice) => void;
   submitting: boolean;
+  delegatedTo: string | null;
 }
 
-function ProposalCard({ proposal, voted, selectedChoice, onVote, submitting }: ProposalCardProps) {
+function ProposalCard({
+  proposal,
+  voted,
+  selectedChoice,
+  onVote,
+  submitting,
+  delegatedTo,
+}: ProposalCardProps) {
   const secs = secondsUntil(proposal.end_time);
   const endingSoon = secs > 0 && secs < 3600;
+  const isDelegated = delegatedTo !== null;
 
   return (
     <article
@@ -254,6 +325,14 @@ function ProposalCard({ proposal, voted, selectedChoice, onVote, submitting }: P
         <p className="already-voted" aria-live="polite">
           You voted <strong>{voted}</strong> on this proposal.
         </p>
+      ) : isDelegated ? (
+        <p className="delegated-blocked" role="status" aria-live="polite">
+          You have delegated your voting power to{" "}
+          <strong>
+            {delegatedTo!.slice(0, 6)}…{delegatedTo!.slice(-4)}
+          </strong>
+          . Undelegate to vote directly on this proposal.
+        </p>
       ) : (
         <div
           className="vote-actions"
@@ -300,6 +379,12 @@ export default function VotingPanel() {
   const [pendingChoice, setPendingChoice] = useState<VoteChoice | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  // Delegation state: the address this voter has delegated to, if any.
+  const [delegatedTo, setDelegatedTo] = useState<string | null>(null);
+  const [delegateInput, setDelegateInput] = useState("");
+  const [delegating, setDelegating] = useState(false);
+  const [delegationError, setDelegationError] = useState<string | null>(null);
+
   // Countdown tick ref
   const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [, forceUpdate] = useState(0);
@@ -345,12 +430,22 @@ export default function VotingPanel() {
   // ── Vote flow ─────────────────────────────────────────────────────────────
 
   function openConfirmation(proposal: RawProposal, choice: VoteChoice) {
+    if (delegatedTo) {
+      // Delegated voters cannot vote directly; the UI already blocks this,
+      // but guard here as well so no vote transaction can be submitted.
+      return;
+    }
     setPendingProposal(proposal);
     setPendingChoice(choice);
   }
 
   async function confirmVote() {
     if (!pendingProposal || !pendingChoice || !network) return;
+    if (delegatedTo) {
+      setPendingProposal(null);
+      setPendingChoice(null);
+      return;
+    }
     setSubmitting(true);
     setPendingProposal(null);
     setPendingChoice(null);
@@ -368,6 +463,48 @@ export default function VotingPanel() {
       console.error("[VotingPanel] castVote error:", err);
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  // ── Delegation flow ───────────────────────────────────────────────────────
+
+  async function handleDelegate() {
+    const delegatee = delegateInput.trim();
+    if (!delegatee || !network) return;
+    setDelegationError(null);
+    setDelegating(true);
+    try {
+      const hash = await setDelegationViaFreighter(delegatee, network);
+      setDelegatedTo(delegatee);
+      setDelegateInput("");
+      submit(hash);
+    } catch (err: unknown) {
+      setDelegationError(
+        (err as { message?: string })?.message ?? "Failed to delegate voting power."
+      );
+      submit("error");
+      console.error("[VotingPanel] setDelegation error:", err);
+    } finally {
+      setDelegating(false);
+    }
+  }
+
+  async function handleUndelegate() {
+    if (!network) return;
+    setDelegationError(null);
+    setDelegating(true);
+    try {
+      const hash = await undelegateViaFreighter(network);
+      setDelegatedTo(null);
+      submit(hash);
+    } catch (err: unknown) {
+      setDelegationError(
+        (err as { message?: string })?.message ?? "Failed to undelegate voting power."
+      );
+      submit("error");
+      console.error("[VotingPanel] undelegate error:", err);
+    } finally {
+      setDelegating(false);
     }
   }
 
@@ -416,6 +553,60 @@ export default function VotingPanel() {
         </div>
       )}
 
+      {/* Delegation panel */}
+      {connected && (
+        <div className="delegation-panel" aria-label="Vote delegation">
+          <h3>Vote Delegation</h3>
+          {delegatedTo ? (
+            <div className="delegation-status" role="status" aria-live="polite">
+              <p>
+                Delegated: your voting power is delegated to{" "}
+                <strong>
+                  {delegatedTo.slice(0, 6)}…{delegatedTo.slice(-4)}
+                </strong>
+                . You cannot vote directly until you undelegate.
+              </p>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={handleUndelegate}
+                disabled={delegating}
+                aria-label="Undelegate voting power"
+              >
+                {delegating ? "Undelegating…" : "Undelegate"}
+              </button>
+            </div>
+          ) : (
+            <div className="delegation-form">
+              <label htmlFor="delegate-address">Delegate to address</label>
+              <input
+                id="delegate-address"
+                type="text"
+                value={delegateInput}
+                onChange={(e) => setDelegateInput(e.target.value)}
+                placeholder="G…"
+                disabled={delegating}
+                aria-label="Delegatee address"
+              />
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={handleDelegate}
+                disabled={delegating || delegateInput.trim().length === 0}
+                aria-label="Delegate voting power"
+              >
+                {delegating ? "Delegating…" : "Delegate"}
+              </button>
+            </div>
+          )}
+          {delegationError && (
+            <p role="alert" className="delegation-error">
+              {delegationError}
+            </p>
+          )}
+        </div>
+      )}
+
       {/* No active proposals */}
       {connected && !loading && !fetchError && proposals.length === 0 && (
         <p role="status">No active proposals found.</p>
@@ -432,6 +623,7 @@ export default function VotingPanel() {
                 selectedChoice={pendingProposal?.id === p.id ? pendingChoice : undefined}
                 onVote={(choice) => openConfirmation(p, choice)}
                 submitting={submitting}
+                delegatedTo={delegatedTo}
               />
             </li>
           ))}

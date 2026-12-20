@@ -224,19 +224,162 @@ and rollback procedures for each failure mode.
 Production containers (`backend`, `indexer`) log structured JSON to stdout. Local `json-file`
 rotation (`docker-compose.yml`, 100MB × 5 files per service) bounds host disk usage, but mainnet
 deployments must also ship logs to a centralised backend (Loki or CloudWatch Logs) with **30-day
-retention**. See [docs/logging.md](logging.md) for driver configuration and retention setup.
+retention**.
+
+> **See the consolidated observability guide:** [docs/observability.md](observability.md) — it is
+> the single source of truth for log driver configuration, retention, metrics, dashboards, and
+> alert routing. The notes below are a quick reference only.
+
+---
+
+## Incident Response
+
+Use this section when a mainnet deployment or a running mainnet service misbehaves. Work through
+**Detect → Mitigate → Rollback** in order; do not skip straight to rollback before the incident
+is understood and the status has been communicated.
+
+### 1. Detect
+
+Confirm the incident from at least one independent signal before paging:
+
+| Source | What to check |
+|--------|---------------|
+| **Prometheus alerts** | Rules live in [`infra/prometheus/alerts.yml`](../infra/prometheus/alerts.yml). Check the Alertmanager UI or `curl -s localhost:9093/api/v2/alerts`. |
+| **Health probes** | `GET /live` (process liveness) and `GET /ready` (dependency readiness — DB, RPC). A failing `/ready` with a passing `/live` means a dependency is down, not the process. |
+| **Grafana dashboards** | [VoteChain Backend dashboard](http://localhost:3002/d/votechain-backend) — error rate, request latency, indexer lag. |
+| **Logs** | Structured JSON on stdout; query the centralised backend (Loki / CloudWatch Logs) for `level=error` and the affected service name. |
+| **On-chain state** | [Stellar Expert](https://stellar.expert) — contract events, transaction failures, admin calls. |
+
+Record the first detection time, the alert name, and the affected contract IDs / service names in
+the incident channel.
+
+### 2. Mitigate
+
+Stop the bleeding before fixing the root cause:
+
+1. **Pause the governance contract** (blocks all state-changing operations while leaving reads
+   intact):
+   ```bash
+   stellar contract invoke \
+     --id "$GOVERNANCE_CONTRACT_ID" \
+     --source "$ADMIN_SECRET_KEY" \
+     --network mainnet \
+     -- pause --admin "$ADMIN_ADDRESS"
+   ```
+   Verify with a read call (`is_paused` / `get_config`) and note the ledger number in the
+   incident channel. Unpausing is the same call with `unpause`.
+2. **Disable affected services** — scale down or stop the unhealthy component so it cannot write
+   bad state:
+   ```bash
+   docker compose stop backend indexer   # or: systemctl stop votechain-indexer
+   ```
+3. **Communicate status** — post an initial update in the incident channel within 15 minutes of
+   detection: what is affected, what has been paused/stopped, and the next update time. Update
+   the public status page if user-facing behaviour is degraded.
+4. **Preserve evidence** — capture logs and metrics snapshots before restarting anything.
+
+### 3. Rollback
+
+If mitigation is not sufficient, follow the [Rollback](#rollback) procedure below. Rollback is
+only appropriate when a **newly deployed** version is the cause; for admin-key compromise use
+[docs/admin-key-rotation-runbook.md](admin-key-rotation-runbook.md) instead.
+
+---
+
+## On-call Contacts and Escalation
+
+| Role | Who | Contact | Escalation timeout |
+|------|-----|---------|--------------------|
+| **Primary on-call** | Rotating engineer (see PagerDuty schedule) | PagerDuty → `votechain-mainnet` service | Acknowledge within **5 min** |
+| **Secondary on-call** | Rotating engineer (backup) | PagerDuty auto-escalation | Escalated automatically after **5 min** unacknowledged |
+| **Release engineer** | Owner of the current release | `#votechain-releases` Slack channel | Escalate after **15 min** without mitigation |
+| **Security lead** | Security team lead | PagerDuty → `votechain-security` service | Escalate immediately on suspected key compromise or unauthorised admin call |
+
+**Paging channel:** PagerDuty service `votechain-mainnet` (primary/secondary) and
+`votechain-security` (security). All incident discussion happens in the `#votechain-incidents`
+Slack channel; the PagerDuty incident is the system of record for timeline and postmortem.
+
+**Escalation rules:**
+
+- No acknowledgement within 5 minutes → PagerDuty escalates to the secondary on-call.
+- No mitigation within 15 minutes → page the release engineer.
+- Any suspected key compromise, unauthorised admin call, or contract drain → page the security
+  lead **immediately**, in parallel with the primary on-call.
+- After resolution, open a postmortem within 48 hours and link it from the incident record.
 
 ---
 
 ## Rollback
 
-There is no on-chain contract rollback. Once deployed, a contract is immutable.
+There is no on-chain contract rollback. Once deployed, a contract is immutable. Rollback means
+**re-pointing the deployment at the last known-good release** using the tested rollback script
+introduced in #597.
 
-Mitigation options:
+### Tested rollback script
+
+The rollback path is [`scripts/rollback_mainnet.sh`](../scripts/rollback_mainnet.sh). It is
+exercised in CI against staging on every release, so it is the only supported rollback
+mechanism — do not hand-edit contract addresses during an incident.
+
+**Preconditions:**
+
+- The previous release's contract addresses and WASM hashes are recorded in the GitHub Release
+  for that version (see [Step 8](#8-verify-the-github-release)).
+- `MAINNET_SECRET_KEY` and `MAINNET_ADMIN_ADDRESS` are available in your shell (never commit
+  them).
+- The governance contract is paused (see [Mitigate](#2-mitigate)) so no writes land mid-rollback.
+- You have confirmed with the release engineer that rollback — not forward-fix — is the chosen
+  path.
+
+**Required environment variables:**
+
+| Variable | Description |
+|----------|-------------|
+| `STELLAR_SECRET_KEY` | Deployer/admin secret key for mainnet |
+| `STELLAR_ADMIN_ADDRESS` | Admin address for the governance contract |
+| `ROLLBACK_TARGET_VERSION` | Version tag to roll back to (e.g. `v1.2.2`) |
+
+**Invocation:**
+
+```bash
+# 1. Dry-run first — prints the target addresses and the config diff, changes nothing
+STELLAR_SECRET_KEY=$KEY \
+STELLAR_ADMIN_ADDRESS=$ADMIN \
+ROLLBACK_TARGET_VERSION=v1.2.2 \
+./scripts/rollback_mainnet.sh --mainnet --dry-run
+
+# 2. Real rollback (requires interactive confirmation)
+STELLAR_SECRET_KEY=$KEY \
+STELLAR_ADMIN_ADDRESS=$ADMIN \
+ROLLBACK_TARGET_VERSION=v1.2.2 \
+./scripts/rollback_mainnet.sh --mainnet
+```
+
+The script:
+
+1. Resolves the target release's contract addresses from the GitHub Release metadata.
+2. Rewrites `config/mainnet.toml` and `.env.mainnet` to point at the target addresses.
+3. Restarts `backend` and `indexer` so they pick up the new configuration.
+4. Verifies the contracts are reachable via `total_supply` / `get_config` reads.
+
+**Post-rollback verification:**
+
+- [ ] `config/mainnet.toml` contains the target version's token and governance contract IDs
+      (`git diff config/mainnet.toml` shows only the expected address changes).
+- [ ] `.env.mainnet` contains the matching `TOKEN_CONTRACT_ID` / `GOVERNANCE_CONTRACT_ID`.
+- [ ] `GET /ready` returns 200 and the indexer lag metric is below 60s.
+- [ ] Unpause the governance contract if the rollback target should accept writes.
+- [ ] Commit the config change with `chore: rollback mainnet to vX.Y.Z [skip ci]` and post the
+      outcome in the incident channel.
+
+**Other mitigation options** (when rollback is not appropriate):
 
 1. **Pause the contract** — Call `pause(admin)` to block all state-changing operations.
-2. **Deploy a new version** — Push a new version tag to trigger a new deployment.
-3. **Update config** — Point `config/mainnet.toml` to the new contract addresses.
+2. **Deploy a new version** — Push a new version tag to trigger a new deployment via
+   [`scripts/deploy_mainnet.sh`](../scripts/deploy_mainnet.sh) / the
+   [deploy-mainnet workflow](../.github/workflows/deploy-mainnet.yml).
+3. **Rotate the admin key** — If the admin key is suspected compromised, follow
+   [docs/admin-key-rotation-runbook.md](admin-key-rotation-runbook.md).
 
 ---
 
