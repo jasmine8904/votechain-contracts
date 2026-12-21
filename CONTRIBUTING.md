@@ -13,6 +13,7 @@ Thank you for contributing! VoteChain is an open-source governance protocol buil
 - [Branching Strategy](#branching-strategy)
 - [Commit Messages](#commit-messages)
 - [Development Workflow](#development-workflow)
+  - [Running Tests by Area](#running-tests-by-area)
 - [Architecture Decision Records](#architecture-decision-records)
 - [Pull Request Process](#pull-request-process)
 - [Code Review Expectations](#code-review-expectations)
@@ -342,6 +343,86 @@ cargo test test_cast_vote_and_finalise_passed
 
 # Show println!/dbg! output from passing tests
 cargo test -- --nocapture
+```
+
+### Running Tests by Area
+
+The repository contains several independent areas, each with its own test
+runner. Run the commands below from the repository root unless a `cd` is shown.
+For environment setup (Rust toolchain, Node.js, Playwright browsers, etc.) see
+[`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md).
+
+#### Contracts (Rust / Soroban)
+
+**Prerequisites:** Rust stable toolchain and the `wasm32-unknown-unknown` target
+(`rustup target add wasm32-unknown-unknown`).
+
+```bash
+# All contract crates (unit + property-based tests)
+cargo test
+
+# A single contract crate
+cargo test -p votechain-governance
+cargo test -p votechain-token
+```
+
+#### Backend (Vitest)
+
+**Prerequisites:** Node.js 18+ and installed dependencies (`cd backend && npm ci`).
+
+```bash
+# Run the backend test suite
+cd backend && npm test
+
+# Or invoke Vitest directly
+cd backend && npx vitest run
+```
+
+#### Frontend (Vitest)
+
+**Prerequisites:** Node.js 18+ and installed dependencies (`cd frontend && npm ci`).
+
+```bash
+# Run the frontend unit test suite
+cd frontend && npm test
+
+# Or invoke Vitest directly
+cd frontend && npx vitest run
+```
+
+#### Playwright end-to-end tests
+
+**Prerequisites:** Node.js 18+, installed frontend dependencies
+(`cd frontend && npm ci`), and Playwright browsers
+(`cd frontend && npx playwright install`).
+
+```bash
+# Run the Playwright e2e suite
+cd frontend && npx playwright test
+```
+
+#### Indexer end-to-end tests
+
+**Prerequisites:** Node.js 18+ and installed indexer dependencies
+(`cd indexer && npm ci`).
+
+```bash
+# Run the indexer e2e suite
+cd indexer && npm run test:e2e
+```
+
+#### Fuzz tests
+
+**Prerequisites:** `cargo-fuzz` (`cargo install cargo-fuzz`) and a nightly
+toolchain (`rustup toolchain install nightly`). Replace `<target>` with a fuzz
+target name from `fuzz/fuzz_targets/`.
+
+```bash
+# List available fuzz targets
+cargo fuzz list
+
+# Run a specific fuzz target
+cargo fuzz run <target>
 ```
 
 ### Formatting and linting
