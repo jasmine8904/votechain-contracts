@@ -36,3 +36,16 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
     </WalletProvider>
   </React.StrictMode>
 );
+
+// issue #696 — register the PWA service worker in production builds only so the
+// app shell is cached for offline use and the app becomes installable on mobile.
+if ('serviceWorker' in navigator && import.meta.env.PROD) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker
+      .register('/sw.js', { scope: '/' })
+      .catch((error) => {
+        // Registration failures should never break the app.
+        console.error('Service worker registration failed:', error);
+      });
+  });
+}

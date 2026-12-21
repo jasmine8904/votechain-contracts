@@ -170,6 +170,17 @@ export function TransactionToast({
             {tx.error}
           </div>
         )}
+
+        {isError && (
+          <a
+            href="/docs/faq.md#why-did-my-vote-revert"
+            target="_blank"
+            rel="noreferrer"
+            style={{ fontSize: 12, color: "#90caf9", display: "block", marginTop: 4 }}
+          >
+            {t("transaction.faqLink", "Why did my vote revert? See the FAQ")} ↗
+          </a>
+        )}
   
         <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
           {tx.status === "failed" && onRetry && (

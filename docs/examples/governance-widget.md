@@ -10,6 +10,29 @@ Build and host the widget bundle on a static HTTPS origin you control, then add
 one script tag and one custom element to your HTML. The `votechain-widget`
 package is not currently published to npm, so a jsDelivr URL will not work yet.
 
+### Copy-paste embed snippet
+
+Paste this into the `<body>` of any page. Replace the `src` URL with the
+location of your hosted build and `api-url` with your VoteChain API origin:
+
+```html
+<votechain-proposals
+  api-url="https://api.votechain.dev"
+  theme="light"
+  limit="5"
+  filter-state="active">
+</votechain-proposals>
+
+<!-- Replace this URL with the location of your hosted build. -->
+<script src="https://static.example.org/votechain-widget.iife.js" defer></script>
+```
+
+That is all that is required — no build step, framework, or wallet connection.
+The script registers the `<votechain-proposals>` custom element, and the element
+fetches proposals from `{api-url}/api/proposals` once it is connected.
+
+### Full page example
+
 ```html
 <!DOCTYPE html>
 <html lang="en">
@@ -35,12 +58,12 @@ package is not currently published to npm, so a jsDelivr URL will not work yet.
 
 ## Attributes
 
-| Attribute      | Type             | Default    | Description                                          |
-|----------------|------------------|------------|------------------------------------------------------|
-| `api-url`      | string (URL)     | —          | Base URL of the VoteChain API. **Required.**         |
-| `theme`        | `light` \| `dark`| `light`    | Widget colour scheme.                                |
-| `limit`        | number           | `5`        | Maximum number of proposals to display.              |
-| `filter-state` | string           | `active`   | Filter by proposal state (`active`, `passed`, `rejected`, `executed`, `cancelled`). Pass `""` to show all states. |
+| Attribute      | Type              | Required | Default  | Description |
+|----------------|-------------------|----------|----------|-------------|
+| `api-url`      | string (URL)      | Yes      | —        | Base URL of the VoteChain API. The widget requests `GET {api-url}/api/proposals`. Must be an absolute `https://` URL in production. |
+| `theme`        | `light` \| `dark` | No       | `light`  | Widget colour scheme. Any other value falls back to `light`. |
+| `limit`        | number            | No       | `5`      | Maximum number of proposals to display. |
+| `filter-state` | string            | No       | `active` | Filter by proposal state: `active`, `passed`, `rejected`, `executed`, or `cancelled`. Pass `""` (empty string) to show all states. |
 
 Changing an observed attribute after the element is connected causes the widget
 to rerender and fetch proposals again. For example:
@@ -98,6 +121,46 @@ attributes or JavaScript callback API. Loading, empty, and error states are
 rendered inside the component. Do not rely on `onload`, `onerror`, or custom
 event names; callback support requires a widget implementation change.
 
+## Content Security Policy (CSP)
+
+If your page sends a `Content-Security-Policy` header or `<meta>` tag, allow
+the two origins the widget touches. A minimal policy for a page embedding the
+widget looks like this:
+
+```text
+Content-Security-Policy:
+  default-src 'self';
+  script-src 'self' https://static.example.org;
+  connect-src 'self' https://api.votechain.dev;
+  style-src 'self' 'unsafe-inline';
+  img-src 'self' data:;
+```
+
+| Directive     | What to allow | Why |
+|---------------|---------------|-----|
+| `script-src`  | The origin hosting `votechain-widget.iife.js` (for example `https://static.example.org`) | The bundle is loaded with a classic `<script src>` tag. If you host the bundle on the same origin as the page, `'self'` is enough. |
+| `connect-src` | The `api-url` origin (for example `https://api.votechain.dev`) | The widget calls `fetch("{api-url}/api/proposals")`. Without this, the request is blocked by CSP before CORS is even considered. |
+| `style-src`   | `'self'` plus `'unsafe-inline'`, or a `'nonce-…'`/`'sha256-…'` hash if you prefer | The widget renders its styles inside a Shadow DOM `<style>` element. Shadow DOM styles are still subject to the *document's* `style-src`; `'unsafe-inline'` is the simplest option. A nonce or hash works only if you can inject it into the widget's style element, which the current build does not support, so `'unsafe-inline'` is the practical choice. |
+| `img-src`     | `'self'` and `data:` (add your avatar/logo origin if you render images alongside the widget) | The widget itself does not load remote images, but `data:` covers inline icons and avoids breaking your own page assets. |
+| `frame-src`   | Not required | The widget is a custom element, not an `<iframe>`. Do not add the API origin to `frame-src`. |
+
+Notes and exceptions:
+
+- **No `unsafe-eval` needed.** The bundle does not use `eval` or `new Function`.
+- **No `worker-src` needed.** The widget does not spawn Web Workers.
+- **`script-src` and `connect-src` are independent.** Allowing the bundle origin
+  does not allow the API origin, and vice versa; both directives are required
+  when the two origins differ.
+- **Subresource Integrity.** If you pin the bundle, add an `integrity` attribute
+  to the `<script>` tag; the `script-src` origin entry is still required.
+- **CSP does not replace CORS.** `connect-src` lets the browser *attempt* the
+  request; the API must still allow your page's origin via `ALLOWED_ORIGINS`
+  (see the next section).
+- **COOP/COEP are unaffected.** The API's `Cross-Origin-Opener-Policy` and
+  `Cross-Origin-Embedder-Policy` headers do not interact with your page's CSP,
+  and you do not need to add `crossorigin` or `credentialless` attributes to the
+  script tag. See "Cross-origin isolation headers" below.
+
 ## Cross-origin requests (CORS)
 
 The widget fetches `GET {api-url}/api/proposals` from the visitor's browser. If
@@ -114,6 +177,10 @@ trailing slash. The default backend configuration allows only
 `http://localhost:5173`; production origins must be configured explicitly. The
 widget sends a read-only request without credentials or an API key. Serve both
 the page and API over HTTPS in production to avoid mixed-content blocking.
+
+CORS and CSP are complementary: `connect-src` in your CSP decides whether the
+browser may contact the API origin at all, and `ALLOWED_ORIGINS` on the API
+decides whether that origin is accepted. Both must permit the request.
 
 ## Cross-origin isolation headers
 

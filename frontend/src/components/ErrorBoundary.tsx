@@ -28,6 +28,8 @@ interface State {
 const GITHUB_ISSUES_URL =
   "https://github.com/veracindarella/votechain-contracts/issues/new?template=bug_report.yml";
 
+const FAQ_URL = "/docs/faq.md";
+
 export class ErrorBoundary extends Component<Props, State> {
   state: State = { error: null };
 
@@ -77,6 +79,11 @@ export class ErrorBoundary extends Component<Props, State> {
               : i18n.t("app.unexpectedError")}
           </p>
           <button onClick={this.handleRetry}>{i18n.t("app.tryAgain")}</button>
+          <p>
+            <a href={FAQ_URL} target="_blank" rel="noopener noreferrer">
+              {i18n.t("app.faqLink")}
+            </a>
+          </p>
         </div>
       );
     }

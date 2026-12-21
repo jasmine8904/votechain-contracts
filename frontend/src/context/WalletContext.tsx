@@ -46,10 +46,34 @@ export interface WalletContextValue {
   connecting: boolean;
   /** Last connection error message, or null */
   error: string | null;
+  /** Configured contract admin public key, or null when unset */
+  adminAddress: string | null;
+  /** True when the connected wallet matches the configured admin address */
+  isAdmin: boolean;
   /** Request wallet access and read address + network */
   connect: () => Promise<void>;
   /** Clear wallet state (no on-chain action needed for Freighter) */
   disconnect: () => void;
+}
+
+/**
+ * Resolve the configured contract admin address.
+ * Prefers VITE_ADMIN_STELLAR_ADDRESS, falling back to a backend-provided
+ * value exposed on window.__VOTECHAIN_ADMIN_ADDRESS__.
+ */
+function getConfiguredAdminAddress(): string | null {
+  const envValue = (
+    import.meta as unknown as { env?: Record<string, string | undefined> }
+  )?.env?.VITE_ADMIN_STELLAR_ADDRESS;
+  const winValue = (window as unknown as Record<string, unknown>)
+    .__VOTECHAIN_ADMIN_ADDRESS__;
+  const candidate =
+    typeof envValue === 'string' && envValue.trim()
+      ? envValue
+      : typeof winValue === 'string' && winValue.trim()
+        ? winValue
+        : null;
+  return candidate ? candidate.trim() : null;
 }
 
 // ── Context ──────────────────────────────────────────────────
@@ -70,6 +94,14 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [adminAddress, setAdminAddress] = useState<string | null>(() =>
+    getConfiguredAdminAddress(),
+  );
+
+  // Keep the admin address in sync if it is injected after mount
+  useEffect(() => {
+    setAdminAddress(getConfiguredAdminAddress());
+  }, []);
 
   // Restore session if Freighter is already connected
   useEffect(() => {
@@ -120,12 +152,20 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     setError(null);
   }, []);
 
+  const isAdmin =
+    connected &&
+    !!address &&
+    !!adminAddress &&
+    address.trim() === adminAddress;
+
   const value: WalletContextValue = {
     address,
     network,
     connected,
     connecting,
     error,
+    adminAddress,
+    isAdmin,
     connect,
     disconnect,
   };

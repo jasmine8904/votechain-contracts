@@ -17,8 +17,42 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
+  // PWA assets (public/manifest.webmanifest, public/sw.js, public/icons/*)
+  // are copied verbatim from `public/` into `dist/` by Vite's default
+  // publicDir handling. The service worker is emitted at the site root so
+  // its default scope covers the whole app.
+  publicDir: 'public',
+  build: {
+    outDir: 'dist',
+    // Ensure the service worker and manifest are emitted as-is and not
+    // inlined or hashed, so they can be referenced from index.html and
+    // registered from the root scope.
+    assetsInlineLimit: 0,
+    rollupOptions: {
+      output: {
+        assetFileNames: (assetInfo) => {
+          const name = assetInfo.name ?? '';
+          if (name === 'sw.js' || name === 'manifest.webmanifest') {
+            return '[name][extname]';
+          }
+          return 'assets/[name]-[hash][extname]';
+        },
+      },
+    },
+  },
   server: {
     port: 4173,
+    // Serve the service worker with no-cache headers during development so
+    // updates are picked up immediately.
+    headers: {
+      'Service-Worker-Allowed': '/',
+    },
+  },
+  preview: {
+    port: 4173,
+    headers: {
+      'Service-Worker-Allowed': '/',
+    },
   },
   test: {
     environment: 'jsdom',

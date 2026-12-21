@@ -7,6 +7,8 @@ export const STELLAR_NETWORK: "TESTNET" | "MAINNET" =
     ? "MAINNET"
     : "TESTNET";
 const FREIGHTER_DOWNLOAD = "https://www.freighter.app/";
+/** Link to the troubleshooting FAQ (docs/faq.md). */
+export const FAQ_URL = "/docs/faq.md";
 /** Button stays disabled for this long after every click (debounce). */
 export const CONNECT_DEBOUNCE_MS = 2000;
 /** Consecutive failures before a cooldown is enforced. */
@@ -174,13 +176,19 @@ export function FreighterWallet() {
               : t("wallet.networkMismatch", { network: wallet.network, expected: STELLAR_NETWORK })}{" "}
           <button onClick={() => setMismatchDismissed(true)} aria-label={t("wallet.dismissWarning")}>
             ×
-          </button>
+          </button>{" "}
+          <a href={FAQ_URL} target="_blank" rel="noreferrer" data-testid="faq-link">
+            {t("wallet.faqLink")}
+          </a>
         </span>
       )}
 
       {cooldownUntil !== null && (
         <span role="status" style={{ color: "orange" }}>
-          {t("wallet.cooldown", { seconds: Math.ceil(COOLDOWN_MS / 1000) })}
+          {t("wallet.cooldown", { seconds: Math.ceil(COOLDOWN_MS / 1000) })}{" "}
+          <a href={FAQ_URL} target="_blank" rel="noreferrer" data-testid="faq-link">
+            {t("wallet.faqLink")}
+          </a>
         </span>
       )}
 
@@ -191,7 +199,10 @@ export function FreighterWallet() {
             <a href={FREIGHTER_DOWNLOAD} target="_blank" rel="noreferrer">
               {t("wallet.install")}
             </a>
-          )}
+          )}{" "}
+          <a href={FAQ_URL} target="_blank" rel="noreferrer" data-testid="faq-link">
+            {t("wallet.faqLink")}
+          </a>
         </span>
       )}
     </div>
