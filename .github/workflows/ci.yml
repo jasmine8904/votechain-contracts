@@ -9,6 +9,13 @@ on:
     # Nightly mutation testing run for the governance contract.
     - cron: '0 3 * * *'
 
+concurrency:
+  # Cancel stale runs when a new push arrives on the same ref so only the
+  # latest run completes. The latest run still reports the required checks,
+  # so cancelled runs do not block merge checks.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: "22.8.2"

@@ -7,12 +7,121 @@ use std::{env, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{extract::State, routing::get, Json, Router};
+use opentelemetry::{
+    global,
+    propagation::Extractor,
+    trace::{TraceContextExt, TracerProvider as _},
+    Context as OtelContext, KeyValue,
+};
+use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::TracerProvider as SdkTracerProvider};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use tokio::{net::TcpListener, time::sleep};
 use tracing::{error, info, warn};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::EnvFilter;
+
+// ---------------------------------------------------------------------------
+// OpenTelemetry setup
+// ---------------------------------------------------------------------------
+
+/// Environment variable holding the OTLP collector endpoint (gRPC).
+const OTLP_ENDPOINT_ENV: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+/// Environment variable naming the service in exported traces.
+const SERVICE_NAME_ENV: &str = "OTEL_SERVICE_NAME";
+/// Default OTLP collector endpoint used when `OTEL_EXPORTER_OTLP_ENDPOINT` is unset.
+const DEFAULT_OTLP_ENDPOINT: &str = "http://localhost:4317";
+/// Default service name reported to the collector.
+const DEFAULT_SERVICE_NAME: &str = "votechain-indexer";
+
+/// Initialises the global OpenTelemetry tracer provider (OTLP/gRPC export),
+/// the W3C trace-context propagator, and the `tracing` subscriber with an
+/// OpenTelemetry layer.
+///
+/// Returns the tracer provider so the caller can flush and shut it down
+/// gracefully before the process exits.
+fn init_tracing() -> Result<SdkTracerProvider> {
+    let endpoint = env::var(OTLP_ENDPOINT_ENV).unwrap_or_else(|_| DEFAULT_OTLP_ENDPOINT.into());
+    let service_name = env::var(SERVICE_NAME_ENV).unwrap_or_else(|_| DEFAULT_SERVICE_NAME.into());
+
+    let exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint(&endpoint)
+        .build()
+        .context("build OTLP span exporter")?;
+
+    let provider = SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_resource(opentelemetry_sdk::Resource::builder().with_attributes(vec![
+            KeyValue::new("service.name", service_name),
+        ]).build())
+        .build();
+
+    global::set_text_map_propagator(TraceContextPropagator::new());
+    global::set_tracer_provider(provider.clone());
+
+    let tracer = provider.tracer("votechain-indexer");
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_opentelemetry::layer().with_tracer(tracer))
+        .try_init()
+        .context("init tracing subscriber")?;
+
+    Ok(provider)
+}
+
+/// Extracts W3C trace-context headers (`traceparent`, `tracestate`) from an
+/// incoming HTTP request so backend-originated traces continue into the indexer.
+struct HeaderExtractor<'a>(&'a axum::http::HeaderMap);
+
+impl Extractor for HeaderExtractor<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).and_then(|v| v.to_str().ok())
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(|k| k.as_str()).collect()
+    }
+}
+
+/// Continues a remote trace context (if present) on the current tracing span.
+fn attach_remote_context(headers: &axum::http::HeaderMap) {
+    let parent = global::get_text_map_propagator(|propagator| {
+        propagator.extract(&HeaderExtractor(headers))
+    });
+    if parent.span().span_context().is_valid() {
+        let _ = tracing::Span::current().set_parent(parent);
+    }
+}
+
+/// Injects the current span's trace context into outgoing HTTP headers so
+/// downstream services (e.g. the backend) join the same trace.
+fn inject_trace_headers(headers: &mut reqwest::header::HeaderMap) {
+    let cx = tracing::Span::current().context();
+    global::get_text_map_propagator(|propagator| {
+        propagator.inject_context(&cx, &mut HeaderInjector(headers));
+    });
+}
+
+struct HeaderInjector<'a>(&'a mut reqwest::header::HeaderMap);
+
+impl opentelemetry::propagation::Injector for HeaderInjector<'_> {
+    fn set(&mut self, key: &str, value: String) {
+        if let Ok(name) = reqwest::header::HeaderName::from_bytes(key.as_bytes()) {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(&value) {
+                self.0.insert(name, val);
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Config & environment variable validation
@@ -265,6 +374,8 @@ struct HorizonEvent {
 // ---------------------------------------------------------------------------
 
 async fn last_ledger(pool: &PgPool, contract_id: &str) -> Result<u64> {
+    let span = tracing::info_span!("indexer.db.last_ledger", db.system = "postgresql");
+    let _guard = span.enter();
     let row: Option<(i64,)> =
         sqlx::query_as("SELECT last_ledger FROM indexer_cursor WHERE contract_id = $1")
             .bind(contract_id)
@@ -274,6 +385,8 @@ async fn last_ledger(pool: &PgPool, contract_id: &str) -> Result<u64> {
 }
 
 async fn save_cursor(pool: &PgPool, contract_id: &str, ledger: u64) -> Result<()> {
+    let span = tracing::info_span!("indexer.db.save_cursor", db.system = "postgresql", ledger);
+    let _guard = span.enter();
     sqlx::query(
         "INSERT INTO indexer_cursor (contract_id, last_ledger)
          VALUES ($1, $2)
@@ -287,6 +400,8 @@ async fn save_cursor(pool: &PgPool, contract_id: &str, ledger: u64) -> Result<()
 }
 
 async fn insert_event(pool: &PgPool, ev: &HorizonEvent, topic: &str) -> Result<()> {
+    let span = tracing::info_span!("indexer.db.insert_event", db.system = "postgresql", topic);
+    let _guard = span.enter();
     let proposal_id: Option<i64> = ev.topic.get(1).and_then(|v| v.as_i64());
     sqlx::query(
         "INSERT INTO contract_events
@@ -317,8 +432,11 @@ async fn call_invalidate(client: &Client, backend_url: &str, proposal_id: Option
         Some(id) => serde_json::json!({ "id": id }),
         None => serde_json::json!({}),
     };
+    let mut headers = reqwest::header::HeaderMap::new();
+    inject_trace_headers(&mut headers);
     match client
         .post(&url)
+        .headers(headers)
         .json(&body)
         .timeout(Duration::from_secs(5))
         .send()
@@ -343,7 +461,8 @@ async fn call_invalidate(client: &Client, backend_url: &str, proposal_id: Option
 async fn ingest(pool: PgPool, cfg: Config) {
     let client = Client::new();
     loop {
-        match poll_once(&client, &pool, &cfg).await {
+        let poll_span = tracing::info_span!("indexer.poll");
+        match poll_once(&client, &pool, &cfg).instrument(poll_span).await {
             Ok(count) => {
                 if count > 0 {
                     info!(count, "ingested events");
@@ -356,6 +475,8 @@ async fn ingest(pool: PgPool, cfg: Config) {
 }
 
 async fn poll_once(client: &Client, pool: &PgPool, cfg: &Config) -> Result<usize> {
+    use tracing::Instrument;
+
     let cursor = last_ledger(pool, &cfg.contract_id).await?;
 
     let url = format!(
@@ -363,14 +484,24 @@ async fn poll_once(client: &Client, pool: &PgPool, cfg: &Config) -> Result<usize
         cfg.horizon_url, cfg.contract_id, cursor
     );
 
-    let page: HorizonEventsPage = client
-        .get(&url)
-        .timeout(Duration::from_secs(10))
-        .send()
+    let page: HorizonEventsPage = {
+        let span = tracing::info_span!("indexer.horizon.fetch", cursor);
+        async {
+            let mut headers = reqwest::header::HeaderMap::new();
+            inject_trace_headers(&mut headers);
+            client
+                .get(&url)
+                .headers(headers)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await
+        }
+        .instrument(span)
         .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    };
 
     let records = page.embedded.records;
     if records.is_empty() {
@@ -387,6 +518,14 @@ async fn poll_once(client: &Client, pool: &PgPool, cfg: &Config) -> Result<usize
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
 
+        let event_span = tracing::info_span!(
+            "indexer.event.process",
+            ledger = ev.ledger,
+            topic,
+            tx_hash = %ev.transaction_hash
+        );
+        let _guard = event_span.enter();
+
         match topic {
             "init" | "created" | "vote" | "final" | "executed" | "cancelled" | "qupdate"
             | "admxfer" | "paused" | "unpaused" | "durationupdate" => {
@@ -399,9 +538,14 @@ async fn poll_once(client: &Client, pool: &PgPool, cfg: &Config) -> Result<usize
                         let proposal_id: Option<i64> = ev.topic.get(1).and_then(|v| v.as_i64());
                         let client = client.clone();
                         let backend_url = backend_url.clone();
-                        tokio::spawn(async move {
-                            call_invalidate(&client, &backend_url, proposal_id).await;
-                        });
+                        let parent_cx = tracing::Span::current().context();
+                        tokio::spawn(
+                            async move {
+                                let _ = OtelContext::current_with_span(parent_cx.span().clone());
+                                call_invalidate(&client, &backend_url, proposal_id).await;
+                            }
+                            .instrument(tracing::info_span!("indexer.cache.invalidate", proposal_id)),
+                        );
                     }
                 }
             }
@@ -432,7 +576,13 @@ struct EventRow {
     ingested_at: chrono::DateTime<chrono::Utc>,
 }
 
-async fn list_events(State(pool): State<PgPool>) -> Json<Vec<EventRow>> {
+async fn list_events(
+    State(pool): State<PgPool>,
+    headers: axum::http::HeaderMap,
+) -> Json<Vec<EventRow>> {
+    let span = tracing::info_span!("indexer.http.list_events");
+    attach_remote_context(&headers);
+    let _guard = span.enter();
     let rows = sqlx::query_as::<_, EventRow>(
         "SELECT id, ledger_seq, tx_hash, topic, proposal_id, payload, ingested_at
          FROM contract_events ORDER BY ledger_seq DESC LIMIT 100",
@@ -446,7 +596,11 @@ async fn list_events(State(pool): State<PgPool>) -> Json<Vec<EventRow>> {
 async fn list_proposal_events(
     State(pool): State<PgPool>,
     axum::extract::Path(id): axum::extract::Path<i64>,
+    headers: axum::http::HeaderMap,
 ) -> Json<Vec<EventRow>> {
+    let span = tracing::info_span!("indexer.http.list_proposal_events", proposal_id = id);
+    attach_remote_context(&headers);
+    let _guard = span.enter();
     let rows = sqlx::query_as::<_, EventRow>(
         "SELECT id, ledger_seq, tx_hash, topic, proposal_id, payload, ingested_at
          FROM contract_events WHERE proposal_id = $1 ORDER BY ledger_seq ASC",
@@ -464,7 +618,7 @@ async fn list_proposal_events(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    let tracer_provider = init_tracing()?;
 
     let cfg = Config::from_env()?;
 
@@ -502,7 +656,14 @@ async fn main() -> Result<()> {
     let addr = "0.0.0.0:4000";
     let listener = TcpListener::bind(addr).await?;
     info!("VoteChain indexer API on {addr}");
-    axum::serve(listener, app).await?;
+    let serve_result = axum::serve(listener, app).await;
+
+    // Flush any buffered spans to the collector before exiting.
+    if let Err(e) = tracer_provider.shutdown() {
+        warn!("failed to shut down tracer provider: {e:?}");
+    }
+
+    serve_result?;
     Ok(())
 }
 

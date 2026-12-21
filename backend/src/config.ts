@@ -70,6 +70,12 @@ export function loadConfig(env: Env = process.env) {
     proposalItemTtl: int("PROPOSAL_ITEM_TTL", 10),
     leaderboardCacheTtl: int("LEADERBOARD_CACHE_TTL", 60),
 
+    /** OTLP collector endpoint for distributed traces (#599). */
+    otlpEndpoint: str("OTEL_EXPORTER_OTLP_ENDPOINT"),
+    serviceName: str("OTEL_SERVICE_NAME") ?? "votechain-backend",
+    /** OTEL_SDK_DISABLED=true turns tracing off; anything else leaves it on. */
+    tracingEnabled: (str("OTEL_SDK_DISABLED")?.toLowerCase() ?? "false") !== "true",
+
     stellarRpcUrl: str("STELLAR_RPC_URL"),
     sorobanRpcUrl: str("SOROBAN_RPC_URL") ?? "https://soroban-testnet.stellar.org",
     networkPassphrase:
@@ -106,6 +112,7 @@ const LOGGABLE = [
   "apiKeyReadLimit", "apiKeyWriteLimit", "abuseBurstThreshold",
   "cspReportMaxBytes", "cspReportRateLimit", "cspReportSampleRate",
   "proposalListTtl", "proposalItemTtl", "leaderboardCacheTtl",
+  "otlpEndpoint", "serviceName", "tracingEnabled",
   "networkPassphrase", "governanceContractId",
 ] as const satisfies readonly (keyof Config)[];
 

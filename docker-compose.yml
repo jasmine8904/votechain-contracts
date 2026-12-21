@@ -34,9 +34,13 @@ services:
     environment:
       - PORT=3001
       - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=postgres://postgres:postgres@postgres:5432/backend
+      - INDEXER_URL=http://indexer:3003
     depends_on:
       redis:
         condition: service_healthy   # wait until redis-cli ping returns PONG
+      postgres:
+        condition: service_healthy
     logging: *default-logging
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
@@ -44,6 +48,76 @@ services:
       timeout: 10s
       retries: 3
       start_period: 10s
+
+  # ── Indexer (#608) ──────────────────────────────────────────────────────
+  # Shares Redis and Postgres with the backend so cache invalidation can be
+  # exercised end-to-end by the integration test suite.
+  indexer:
+    build: ./indexer
+    ports:
+      - "3003:3003"
+    environment:
+      - PORT=3003
+      - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=postgres://postgres:postgres@postgres:5432/backend
+      - BACKEND_URL=http://backend:3001
+      - STELLAR_RPC_URL=http://stellar-node:8000
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3003/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=backend
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d backend"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  # ── Integration tests (#608) ────────────────────────────────────────────
+  # Runs the backend -> indexer cache invalidation flow against the live
+  # docker-compose services. Opt in with:
+  #   docker compose --profile test run --rm integration-tests
+  integration-tests:
+    build: .
+    profiles: ["test"]
+    working_dir: /app
+    environment:
+      - NETWORK=local
+      - BACKEND_URL=http://backend:3001
+      - INDEXER_URL=http://indexer:3003
+      - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=postgres://postgres:postgres@postgres:5432/backend
+    depends_on:
+      backend:
+        condition: service_healthy
+      indexer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    command: ["cargo", "test", "--test", "cache_invalidation", "--", "--nocapture"]
+    logging: *default-logging
 
   redis:
     image: redis:7-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499
@@ -114,3 +188,4 @@ services:
 
 volumes:
   cargo-cache:
+  postgres-data:

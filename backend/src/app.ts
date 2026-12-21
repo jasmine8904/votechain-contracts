@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// OpenTelemetry bootstrap MUST be the first import so that instrumented
+// modules (http, express, pg, redis, …) are patched before they are loaded.
+import { shutdownTracing } from "./tracing";
+
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -78,7 +82,7 @@ const corsOptions: cors.CorsOptions = {
     }
   },
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "If-None-Match", "X-Request-Id"],
+  allowedHeaders: ["Content-Type", "Authorization", "If-None-Match", "X-Request-Id", "traceparent", "tracestate"],
   exposedHeaders: ["ETag", "X-Record-Count", "X-Truncated", "X-Request-Id", "X-Cache", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "X-RateLimit-Tier"],
   credentials: true,
   // Tells browsers to cache the preflight response for 10 minutes
@@ -179,7 +183,9 @@ const SHUTDOWN_TIMEOUT_MS = 30_000;
  *   1. Stop the HTTP server accepting new connections.
  *   2. Wait up to SHUTDOWN_TIMEOUT_MS for in-flight requests to finish.
  *   3. Close the Redis connection cleanly.
- *   4. Log the drain count and exit.
+ *   4. Flush and shut down the OpenTelemetry SDK so buffered spans reach the
+ *      collector before the process exits.
+ *   5. Log the drain count and exit.
  *
  * Any error during shutdown is logged but does not prevent process exit so
  * the container is always released by the orchestrator.
@@ -231,6 +237,14 @@ function registerGracefulShutdown(server: http.Server): void {
       } catch (redisErr) {
         console.error("[shutdown] redis quit error:", redisErr);
       }
+    }
+
+    // Flush buffered spans to the OTLP collector before exiting.
+    try {
+      await shutdownTracing();
+      console.log("[shutdown] tracing SDK flushed and shut down");
+    } catch (traceErr) {
+      console.error("[shutdown] tracing shutdown error:", traceErr);
     }
 
     console.log(
