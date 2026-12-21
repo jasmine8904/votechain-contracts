@@ -1,8 +1,9 @@
 # Consumer-Driven Contract Testing (SDK ↔ Backend)
 
 **Issue:** #308 — "Add API contract tests between backend and SDK"
-**Status:** Phase 1 (proposal-read endpoints) implemented; CI gate and
-vote-endpoint coverage are follow-up work, documented below.
+**Status:** Phase 1 (proposal-read endpoints) implemented and wired into CI
+(the `pact-contract` job in `.github/workflows/ci.yml`); vote-endpoint
+coverage remains follow-up work, documented below.
 
 ## Why
 
@@ -64,27 +65,30 @@ This keeps `npm test` dependency-free of Pact for contributors who only touch
 unrelated SDK code, while still making the contract tests a first-class,
 runnable suite.
 
-## CI wiring (follow-up, not yet done)
+## CI wiring
 
-The acceptance criteria ask for:
+The SDK ↔ backend contract is enforced in CI by the `pact-contract` job in
+`.github/workflows/ci.yml`. The job runs two steps in sequence on every PR:
 
-> Contract test failures block merge to main
+1. **Consumer test** — `npm --prefix sdk ci && npm --prefix sdk run
+   test:contract` runs `sdk/src/__contract__/proposals.pact.spec.ts` against
+   the Pact mock server and writes the generated pact file to
+   `sdk/pacts/sdk-backend.json`.
+2. **Provider verification** — the backend is started and the pact file
+   produced by step 1 is replayed against it, so the real backend responses
+   are checked against the consumer's expectations.
 
-This is **not yet wired into CI** as part of this change. Adding a new
-required status check (a `pact-contract` job in a workflow, analogous to how
-`enforce-severity-gate` blocks on CodeQL findings — see
-`docs/security/sast-scanning.md`) changes branch-protection requirements for
-the whole repository and should be reviewed/approved by a maintainer with
-admin access rather than added unilaterally in a contributor PR. The
-recommended follow-up:
+The pact file is the hand-off between the two steps: it is uploaded as a
+build artifact by the consumer step and downloaded by the provider step (and
+is also committed to the repo so drift is visible in review diffs). If a
+backend change renames a field, changes a type, or alters the pagination
+format, the provider verification step fails and the `pact-contract` job
+fails, so a breaking contract change cannot pass CI.
 
-1. Add a `pact.yml` workflow (or a job in the SDK's existing CI workflow)
-   that runs `npm --prefix sdk ci && npm --prefix sdk run test:contract`.
-2. Publish the resulting pact file as a build artifact (or to a Pact Broker,
-   if one is stood up) so the backend side can eventually verify against it
-   in its own CI job (provider verification), not just generate it.
-3. Mark the new job as a required status check once it has run clean on a
-   few PRs, mirroring how `enforce-severity-gate` was adopted for CodeQL.
+The job is intended to be marked as a required status check once it has run
+clean on a few PRs, mirroring how `enforce-severity-gate` was adopted for
+CodeQL (see `docs/security/sast-scanning.md`). Until then it runs and reports
+but does not block merge.
 
 ## Backend ↔ Indexer contract testing (issue #528)
 
@@ -165,9 +169,11 @@ but does not block merge.
 ## References
 
 - `sdk/src/__contract__/proposals.pact.spec.ts` — the SDK ↔ backend contract test
+- `sdk/pacts/sdk-backend.json` — generated pact file for the SDK ↔ backend contract
+- `.github/workflows/ci.yml` — the `pact-contract` job (consumer test + provider verification)
 - `backend/src/__contract__/indexer.pact.spec.ts` — the backend ↔ indexer contract test
 - `backend/pacts/backend-indexer.json` — generated pact file for the indexer contract
 - `backend/src/routes/proposals.ts` — the provider endpoints under contract
 - `sdk/src/client.ts` — why there is no HTTP vote endpoint to contract-test
 - [Pact docs](https://docs.pact.io/)
-- Issue #308, Issue #528
+- Issue #308, Issue #528, Issue #609

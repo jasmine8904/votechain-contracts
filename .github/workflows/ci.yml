@@ -127,6 +127,46 @@ jobs:
             echo "All public contract functions have a test."
           fi
 
+  pact-contract:
+    name: Pact Contract Tests (SDK ↔ Backend)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '20'
+      - name: Install SDK dependencies
+        run: npm --prefix sdk ci
+      - name: Run SDK pact consumer tests
+        # Generates sdk/pacts/votechain-sdk-votechain-backend.json and fails
+        # the job if the consumer contract drifts from the SDK expectations.
+        run: npm --prefix sdk run test:contract
+      - name: Verify generated pact file exists
+        run: |
+          pact_file="sdk/pacts/votechain-sdk-votechain-backend.json"
+          if [ ! -f "$pact_file" ]; then
+            echo "::error::Consumer pact file was not generated at $pact_file"
+            exit 1
+          fi
+          echo "Generated pact file: $pact_file"
+      - name: Install backend dependencies
+        run: npm --prefix backend ci
+      - name: Run provider verification against backend REST API
+        # Starts the backend app and replays the SDK pact against
+        # /proposals and /proposals/:id; any mismatch fails the job.
+        run: npm --prefix backend run test:pact:provider
+        env:
+          PACT_FILE: sdk/pacts/votechain-sdk-votechain-backend.json
+      - name: Upload pact files
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pact-contracts
+          path: |
+            sdk/pacts/*.json
+            backend/pacts/*.json
+          if-no-files-found: warn
+
   deny:
     name: Cargo Deny (bans & advisories)
     runs-on: ubuntu-latest

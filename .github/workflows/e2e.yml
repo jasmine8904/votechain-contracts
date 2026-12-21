@@ -43,6 +43,9 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
+      - name: Build embeddable widget bundle
+        run: npm run build --workspace=widget
+
       - name: Run E2E tests (${{ matrix.project }})
         run: npx playwright test --project=${{ matrix.project }}
         env:
