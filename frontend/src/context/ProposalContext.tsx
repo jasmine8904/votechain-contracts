@@ -29,9 +29,32 @@ import type { Proposal, ProposalState } from '../types';
 
 // ── Types ────────────────────────────────────────────────────
 
+export type GovernanceEventType =
+  | 'proposal_created'
+  | 'voting_start'
+  | 'voting_end'
+  | 'activation';
+
+export interface GovernanceEvent {
+  /** Stable unique identifier for the event */
+  id: string;
+  /** Proposal this event belongs to */
+  proposalId: string;
+  /** Proposal title, for display in calendar entries */
+  proposalTitle: string;
+  /** Kind of governance event */
+  type: GovernanceEventType;
+  /** ISO-8601 timestamp of the event */
+  date: string;
+  /** Current state of the related proposal */
+  proposalState: ProposalState;
+}
+
 export interface ProposalContextValue {
   /** All loaded proposals */
   proposals: Proposal[];
+  /** Governance calendar events derived from the loaded proposals */
+  governanceEvents: GovernanceEvent[];
   /** True while the initial or refresh fetch is in flight */
   loading: boolean;
   /** Fetch error message, or null */
@@ -77,6 +100,64 @@ function transformProposal(raw: RawProposal): Proposal {
     votes: [],
     tags: [],
   };
+}
+
+// ── Governance calendar event derivation ─────────────────────
+
+/**
+ * Derive governance calendar events (proposal creation, voting start,
+ * voting end, and parameter-change activation) from the loaded proposals.
+ * Exported so the calendar can also recompute events from a filtered list.
+ */
+export function deriveGovernanceEvents(proposals: Proposal[]): GovernanceEvent[] {
+  const events: GovernanceEvent[] = [];
+
+  for (const proposal of proposals) {
+    const base = {
+      proposalId: proposal.id,
+      proposalTitle: proposal.title,
+      proposalState: proposal.state,
+    };
+
+    // Proposal creation / voting start (createdAt mirrors the on-chain start_time)
+    if (proposal.createdAt) {
+      events.push({
+        ...base,
+        id: `${proposal.id}:proposal_created`,
+        type: 'proposal_created',
+        date: proposal.createdAt,
+      });
+      events.push({
+        ...base,
+        id: `${proposal.id}:voting_start`,
+        type: 'voting_start',
+        date: proposal.createdAt,
+      });
+    }
+
+    // Voting end
+    if (proposal.endAt) {
+      events.push({
+        ...base,
+        id: `${proposal.id}:voting_end`,
+        type: 'voting_end',
+        date: proposal.endAt,
+      });
+    }
+
+    // Parameter-change activation (execute_after), when present on the proposal
+    const activation = (proposal as Proposal & { executeAfter?: string }).executeAfter;
+    if (activation) {
+      events.push({
+        ...base,
+        id: `${proposal.id}:activation`,
+        type: 'activation',
+        date: activation,
+      });
+    }
+  }
+
+  return events.sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
 }
 
 // ── Fetcher (calls backend API which queries the contract) ──────────────────────────────
@@ -131,7 +212,18 @@ export function ProposalProvider({ children, fetcher }: ProposalProviderProps) {
     refresh();
   }, [refresh]);
 
-  const value: ProposalContextValue = { proposals, loading, error, refresh };
+  const governanceEvents = React.useMemo(
+    () => deriveGovernanceEvents(proposals),
+    [proposals],
+  );
+
+  const value: ProposalContextValue = {
+    proposals,
+    governanceEvents,
+    loading,
+    error,
+    refresh,
+  };
 
   return (
     <ProposalContext.Provider value={value}>{children}</ProposalContext.Provider>

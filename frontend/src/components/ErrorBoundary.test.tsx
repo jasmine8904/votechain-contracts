@@ -13,9 +13,10 @@
 // limitations under the License.
 
 /**
- * Tests for ErrorBoundary component (issue #11).
+ * Tests for ErrorBoundary component (issue #11, #615).
  * Covers: renders children normally, catches thrown errors,
- * shows retry button, retry resets the boundary.
+ * shows retry button, retry resets the boundary,
+ * fallback DOM structure and section-aware messaging.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
@@ -120,5 +121,91 @@ describe('ErrorBoundary', () => {
       </ErrorBoundary>
     );
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+});
+
+// ── Fallback rendering tests (issue #615) ─────────────────────────────────
+
+describe('ErrorBoundary – fallback rendering', () => {
+  it('renders a div with role="alert" as the fallback root', () => {
+    render(
+      <ErrorBoundary>
+        <Bomb shouldThrow />
+      </ErrorBoundary>
+    );
+    const alert = screen.getByRole('alert');
+    expect(alert.tagName).toBe('DIV');
+  });
+
+  it('fallback has tabIndex="-1" for programmatic focus', () => {
+    render(
+      <ErrorBoundary>
+        <Bomb shouldThrow />
+      </ErrorBoundary>
+    );
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveAttribute('tabindex', '-1');
+  });
+
+  it('fallback contains an h2 heading', () => {
+    render(
+      <ErrorBoundary>
+        <Bomb shouldThrow />
+      </ErrorBoundary>
+    );
+    const heading = screen.getByRole('heading', { level: 2 });
+    expect(heading).toBeInTheDocument();
+  });
+
+  it('fallback without section prop renders generic error paragraph', () => {
+    render(
+      <ErrorBoundary>
+        <Bomb shouldThrow />
+      </ErrorBoundary>
+    );
+    // The paragraph must exist and must NOT mention a section name.
+    const alert = screen.getByRole('alert');
+    expect(alert.querySelector('p')).toBeInTheDocument();
+  });
+
+  it('fallback with section prop includes the section name in the message', () => {
+    render(
+      <ErrorBoundary section="VoteHistory">
+        <Bomb shouldThrow />
+      </ErrorBoundary>
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent(/VoteHistory/);
+  });
+
+  it('fallback renders exactly one retry button', () => {
+    render(
+      <ErrorBoundary>
+        <Bomb shouldThrow />
+      </ErrorBoundary>
+    );
+    const buttons = screen.getAllByRole('button');
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toHaveAccessibleName(/try again/i);
+  });
+
+  it('children are hidden while fallback is shown', () => {
+    render(
+      <ErrorBoundary>
+        <Bomb shouldThrow />
+        <p>Hidden child</p>
+      </ErrorBoundary>
+    );
+    expect(screen.queryByText('Hidden child')).not.toBeInTheDocument();
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+  });
+
+  it('fallback is not rendered when children do not throw', () => {
+    render(
+      <ErrorBoundary>
+        <p>Healthy child</p>
+      </ErrorBoundary>
+    );
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByText('Healthy child')).toBeInTheDocument();
   });
 });

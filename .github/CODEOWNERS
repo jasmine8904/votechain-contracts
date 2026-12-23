@@ -16,6 +16,15 @@ frontend/                           @veracindarella/frontend-maintainer
 # GitHub workflows and CI - require maintainers
 .github/workflows/                  @veracindarella/maintainers
 
+# Dependabot and security advisory configuration - require security team review
+.github/dependabot.yml              @veracindarella/security-team
+.github/security/                   @veracindarella/security-team
+.github/ISSUE_TEMPLATE/security*    @veracindarella/security-team
+
+# Security-related paths - require security team review
+SECURITY.md                         @veracindarella/security-team
+docs/security/                      @veracindarella/security-team
+
 # Configuration files - require maintainers
 Cargo.toml                          @veracindarella/maintainers
 Cargo.lock                          @veracindarella/maintainers
@@ -24,4 +33,3 @@ backend/package.json                @veracindarella/maintainers
 
 # Root files - require maintainers
 CONTRIBUTING.md                     @veracindarella/maintainers
-SECURITY.md                         @veracindarella/security-team

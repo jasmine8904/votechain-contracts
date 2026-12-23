@@ -1,3 +1,4 @@
+import { randomBytes } from "crypto";
 import { RequestHandler } from "express";
 import helmet from "helmet";
 
@@ -34,6 +35,49 @@ const permissionsPolicy: RequestHandler = (_req, res, next) => {
 };
 
 /**
+ * Name of the response header that carries the per-request CSP nonce back to
+ * the caller. The governance widget host page reads it (or the server-side
+ * template injects it) and stamps `nonce="..."` onto its allowlisted inline
+ * `<script>` elements so they execute under the strict policy below.
+ */
+export const CSP_NONCE_HEADER = "X-CSP-Nonce";
+
+/**
+ * Builds the strict `Content-Security-Policy` header for a given nonce.
+ *
+ * `script-src` allows only same-origin scripts plus inline scripts carrying
+ * the per-request nonce — `'unsafe-inline'` and `'unsafe-eval'` are never
+ * emitted. `style-src` keeps `'unsafe-inline'` because the Web Component
+ * injects its own stylesheet at runtime, which is not script execution.
+ */
+export const buildContentSecurityPolicy = (nonce: string): string =>
+  [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${nonce}'`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "font-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+
+/**
+ * Generates a fresh cryptographically random nonce per request, stores it on
+ * `res.locals.cspNonce` for downstream handlers/templates, exposes it via the
+ * `X-CSP-Nonce` response header, and sets the strict CSP header.
+ */
+const contentSecurityPolicy: RequestHandler = (_req, res, next) => {
+  const nonce = randomBytes(16).toString("base64");
+  res.locals.cspNonce = nonce;
+  res.setHeader(CSP_NONCE_HEADER, nonce);
+  res.setHeader("Content-Security-Policy", buildContentSecurityPolicy(nonce));
+  next();
+};
+
+/**
  * Cross-origin isolation and feature-policy hardening, applied in addition to
  * the baseline helmet headers configured in `app.ts` (HSTS, frameguard,
  * noSniff, referrerPolicy):
@@ -62,4 +106,5 @@ export const securityHeaders: RequestHandler[] = [
   helmet.crossOriginOpenerPolicy({ policy: "same-origin" }),
   helmet.crossOriginEmbedderPolicy({ policy: "require-corp" }),
   permissionsPolicy,
+  contentSecurityPolicy,
 ];

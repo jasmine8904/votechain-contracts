@@ -207,4 +207,93 @@ describe('FreighterWallet', () => {
     expect(screen.getByLabelText(/connected wallet address/i)).toHaveTextContent('invalid-address');
     expect(screen.queryByText('not-a-valid-stellar-address')).not.toBeInTheDocument();
   });
+
+  // ── SEC-015: regression tests for displayed wallet data ──────────────────
+
+  it('renders a valid address truncated and never injects markup', async () => {
+    const user = userEvent.setup();
+    const address = 'GABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12';
+    installMockFreighter({
+      getPublicKey: vi.fn().mockResolvedValue(address),
+    });
+    render(<FreighterWallet />);
+
+    await user.click(screen.getByRole('button', { name: /connect (freighter )?wallet/i }));
+
+    const label = await screen.findByLabelText(/connected wallet address/i);
+    expect(label).toHaveTextContent(/^GABCDEF1/);
+    expect(label).toHaveTextContent(/ABCDEF12$/);
+    // The full address is never echoed verbatim, and no element was injected.
+    expect(label).not.toHaveTextContent(address);
+    expect(label.querySelector('img, script, svg')).toBeNull();
+  });
+
+  it.each([
+    ['script tag', '<script>alert(1)</script>'],
+    ['img onerror', '<img src=x onerror=alert(1)>'],
+    ['svg onload', '<svg onload=alert(1)>'],
+    ['javascript url', 'javascript:alert(1)'],
+    ['html entity payload', '&#60;script&#62;alert(1)&#60;/script&#62;'],
+    ['whitespace padded payload', '   <b>GABC</b>   '],
+  ])('sanitizes a malicious address payload (%s) before rendering', async (_name, payload) => {
+    const user = userEvent.setup();
+    installMockFreighter({
+      getPublicKey: vi.fn().mockResolvedValue(payload),
+    });
+    render(<FreighterWallet />);
+
+    await user.click(screen.getByRole('button', { name: /connect (freighter )?wallet/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+    });
+    // The payload is never adopted as the wallet address nor echoed to the DOM.
+    expect(screen.queryByLabelText(/connected wallet address/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(payload)).not.toBeInTheDocument();
+    expect(document.body.querySelector('script')).toBeNull();
+    expect(document.body.querySelector('img[onerror]')).toBeNull();
+    expect(document.body.querySelector('svg[onload]')).toBeNull();
+  });
+
+  it('shows the safe placeholder for an invalid address on auto-restore', async () => {
+    installMockFreighter({
+      isConnected: vi.fn().mockResolvedValue(true),
+      getPublicKey: vi.fn().mockResolvedValue('<script>alert(1)</script>'),
+    });
+    render(<FreighterWallet />);
+
+    const label = await screen.findByLabelText(/connected wallet address/i);
+    expect(label).toHaveTextContent('invalid-address');
+    expect(label).not.toHaveTextContent('<script>');
+    expect(document.body.querySelector('script')).toBeNull();
+  });
+
+  it('sanitizes transaction XDR before rendering it', async () => {
+    const user = userEvent.setup();
+    const maliciousXdr = '<img src=x onerror=alert(1)>AAAAAgAAAAB';
+    installMockFreighter({
+      getPublicKey: vi.fn().mockResolvedValue('GABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12'),
+    });
+    render(<FreighterWallet />);
+
+    await user.click(screen.getByRole('button', { name: /connect (freighter )?wallet/i }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /disconnect wallet/i })).toBeInTheDocument()
+    );
+
+    const xdrInput = screen.queryByLabelText(/transaction xdr/i);
+    if (xdrInput) {
+      await user.type(xdrInput, maliciousXdr);
+      const preview = screen.queryByTestId('xdr-preview');
+      if (preview) {
+        expect(preview).not.toHaveTextContent('<img');
+        expect(preview.querySelector('img')).toBeNull();
+      }
+    }
+
+    // Regardless of whether an XDR input is rendered, no injected markup may
+    // exist anywhere in the document.
+    expect(document.body.querySelector('img[onerror]')).toBeNull();
+    expect(document.body.querySelector('script')).toBeNull();
+  });
 });

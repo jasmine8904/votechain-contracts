@@ -4,7 +4,7 @@
 |---|---|
 | Record type | Pre-implementation threat analysis |
 | Date | 2026-10-21 |
-| Status | Informational — no code changed yet; ADR-005 is not implemented |
+| Status | Decision recorded — ADR-005 not implemented; snapshot mitigation (SC-020 extended to all registered tokens) accepted as a blocking design requirement; residual risk accepted pending implementation |
 | Severity | High (pre-mitigation), if ADR-005 ships without a lock/snapshot control |
 | Affected components | `docs/ADR-005-multi-asset-voting.md` (design), future `cast_vote` multi-token weight aggregation, `VotingTokenConfig` |
 | Reporter / reviewer | Security review for issue #309 |
@@ -178,25 +178,51 @@ option is not recommended as the primary control because it depends on
 token-contract capabilities VoteChain does not control for externally
 registered tokens.
 
+## Decision
+
+**Accepted residual risk, with a blocking design constraint on ADR-005.**
+
+- ADR-005 multi-asset voting is **not yet implemented**. `VotingTokenConfig`
+  exists only as a type definition (`contracts/governance/src/types.rs:251`);
+  `lib.rs` still exposes only the single-token `initialize()`, and there is no
+  `initialize_with_tokens()` entry point or multi-token weight-aggregation
+  logic wired into `create_proposal`/`cast_vote`. No multi-asset attack path
+  is reachable in the shipped contract today.
+- The **snapshot mitigation** (SC-020 from SEC-011, extended to iterate over
+  every token in `VotingTokenConfig`) is the **accepted design requirement**
+  for ADR-005. It is a blocking constraint on the ADR-005 implementation
+  tasks: multi-token weight aggregation must not ship without it. The
+  balance-lock-period alternative is rejected as the primary control (see
+  Remediation above).
+- The residual risk described in this document is **accepted pending ADR-005
+  implementation**, on the condition that the snapshot requirement above is
+  enforced before any multi-asset voting code is enabled.
+- The **current single-token snapshot behavior** is the safety boundary for
+  the shipped contract: vote weight is derived from a snapshot taken at
+  proposal creation, so a balance acquired after that point (including via a
+  flash loan repaid in a later transaction) cannot alter a vote's recorded
+  weight. This boundary is demonstrated by the regression test
+  `test_snapshot_blocks_post_creation_flash_loan_weight_inflation` in
+  `contracts/governance/src/security_regression_tests.rs`.
+
 ## Verification
 
-No code exists yet to verify. ADR-005 is "Accepted (v0.2.0+)" and the
-`VotingTokenConfig` struct it describes already exists as a type definition
-(`contracts/governance/src/types.rs:251`), but the contract does not yet use
-it: `lib.rs` only exposes the single-token `initialize()`, and there is no
-`initialize_with_tokens()` entry point or multi-token weight-aggregation logic
-wired into `create_proposal`/`cast_vote`. This document is pending
-verification as follows:
-
-- **Pending:** when `initialize_with_tokens()` and multi-token weight
-  aggregation are implemented, add contract tests mirroring
+- **Verified (single-token boundary):**
+  `contracts/governance/src/security_regression_tests.rs` contains
+  `test_snapshot_blocks_post_creation_flash_loan_weight_inflation`, which
+  demonstrates that a balance acquired after the proposal-creation snapshot
+  (the cross-transaction flash-loan/recycling vector of KI-001) does not
+  increase the weight recorded by `cast_vote`. This is the boundary that the
+  multi-asset snapshot requirement must preserve once ADR-005 lands.
+- **Pending (multi-asset):** when `initialize_with_tokens()` and multi-token
+  weight aggregation are implemented, add contract tests mirroring
   `test_flash_loan_attack_across_transactions_demonstration` (SEC-011) but
   parameterized over ≥2 registered tokens with different
   `weight_multiplier` values, confirming (a) same-transaction borrow+vote+
   repay across any subset of the registered tokens cannot inflate a single
-  `cast_vote` call's recorded weight, and (b) if/when the snapshot mitigation
-  lands, that a token balance change after the snapshot point does not alter
-  an already-cast vote's weight.
+  `cast_vote` call's recorded weight, and (b) the snapshot covers **all**
+  registered tokens, so a balance change in any one of them after the
+  snapshot point does not alter an already-cast vote's weight.
 - **Pending:** update `known-issues.md` KI-001 to cross-reference this
   document once ADR-005 implementation begins, analogous to how SEC-011
   documents the single-token case today.
@@ -207,4 +233,5 @@ verification as follows:
 - [ADR-005 — Multi-Asset Voting Support](../ADR-005-multi-asset-voting.md)
 - [threat-model.md](threat-model.md) — actor T1 (malicious voter), T5 (compromised token contract)
 - [known-issues.md](known-issues.md) — KI-001 (vote weight recycling, no snapshot mechanism)
-- Issue #309
+- `contracts/governance/src/security_regression_tests.rs` — single-token snapshot boundary regression test
+- Issue #309, #634

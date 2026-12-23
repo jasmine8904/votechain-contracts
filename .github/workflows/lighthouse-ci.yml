@@ -41,36 +41,59 @@ jobs:
           curl -f http://localhost:4173 || exit 1
 
       - name: Run Lighthouse CI
+        id: lhci
         uses: treosh/lighthouse-ci-action@v11
         with:
           configPath: './frontend/lighthouserc.json'
           uploadArtifacts: true
           temporaryPublicStorage: true
 
+      - name: Upload Lighthouse results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lighthouse-results
+          path: frontend/.lighthouseci
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: Comment on PR with results
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && always()
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
-            const manifest = JSON.parse(fs.readFileSync('./frontend/.lighthouseci/manifest.json', 'utf-8'));
+            const manifestPath = './frontend/.lighthouseci/manifest.json';
+            if (!fs.existsSync(manifestPath)) {
+              console.log('Lighthouse manifest not found; skipping PR comment.');
+              return;
+            }
+            const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
             const report = manifest[0];
-            
+            if (!report || !report.scores) {
+              console.log('Lighthouse manifest has no scores; skipping PR comment.');
+              return;
+            }
+            const score = (key) => {
+              const value = report.scores[key];
+              return typeof value === 'number' ? Math.round(value * 100) : 'n/a';
+            };
+
             const comment = `
 ## Lighthouse Performance Report
 
 | Metric | Score |
 |--------|-------|
-| Performance | ${report.scores.performance * 100} |
-| Accessibility | ${report.scores.accessibility * 100} |
-| Best Practices | ${report.scores['best-practices'] * 100} |
-| SEO | ${report.scores.seo * 100} |
-| PWA | ${report.scores.pwa * 100} |
+| Performance | ${score('performance')} |
+| Accessibility | ${score('accessibility')} |
+| Best Practices | ${score('best-practices')} |
+| SEO | ${score('seo')} |
+| PWA | ${score('pwa')} |
 
 [View full report](${report.url})
             `;
-            
-            github.rest.issues.createComment({
+
+            await github.rest.issues.createComment({
               issue_number: context.issue.number,
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -79,5 +102,5 @@ jobs:
 
       - name: Performance budget check
         run: |
-          echo "Performance metrics recorded for historical tracking"
-          echo "Target: Lighthouse performance score ≥ 90"
+          echo "Lighthouse CI assertions from frontend/lighthouserc.json enforce minimum scores of 0.9"
+          echo "for performance, accessibility, best-practices and SEO; a regression fails this job."

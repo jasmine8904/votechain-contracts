@@ -41,7 +41,29 @@ const ANALYTICS_CACHE_KEY = "analytics:governance";
 // Matches the dashboard's 60-second refresh requirement (issue #104) so a
 // cache hit never serves data staler than one refresh cycle.
 const CACHE_TTL_SECONDS = 60;
-const ROLLING_WINDOW_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const ROLLING_WINDOW_MS = 30 * 24 * 60 * 60 * 1000; // 30 days (default range)
+
+/** Supported time ranges for the analytics dashboard (#682). */
+export type AnalyticsTimeRange = "7d" | "30d" | "90d" | "all";
+
+const TIME_RANGE_MS: Record<Exclude<AnalyticsTimeRange, "all">, number> = {
+  "7d": 7 * 24 * 60 * 60 * 1000,
+  "30d": ROLLING_WINDOW_MS,
+  "90d": 90 * 24 * 60 * 60 * 1000,
+};
+
+const DEFAULT_TIME_RANGE: AnalyticsTimeRange = "30d";
+
+/** Number of buckets used for the participation-over-time series. */
+const PARTICIPATION_BUCKETS = 12;
+
+function resolveRangeMs(range: AnalyticsTimeRange): number | null {
+  return range === "all" ? null : TIME_RANGE_MS[range];
+}
+
+function cacheKeyForRange(range: AnalyticsTimeRange): string {
+  return `${ANALYTICS_CACHE_KEY}:${range}`;
+}
 
 /** Minimal per-proposal shape needed to compute every metric below. */
 export interface ProposalSnapshot {
@@ -53,17 +75,32 @@ export interface ProposalSnapshot {
   finalisedAt: string | null; // ISO timestamp, null while Active
 }
 
+export interface ParticipationPoint {
+  /** ISO timestamp marking the start of the bucket. */
+  bucket_start: string;
+  /** Number of proposals finalised within the bucket. */
+  proposals: number;
+  /** Average participation rate (unique voters / holders) within the bucket. */
+  participation_rate: number;
+}
+
 export interface GovernanceAnalytics {
   /** Unique voters / total token holders, keyed by proposal id. */
   participation_rate: Record<string, number>;
-  /** passed / finalised proposals, over the last 30 days. */
+  /** passed / finalised proposals, over the selected time range. */
   pass_rate: number;
-  /** average(total_votes / quorum) across all proposals. */
+  /** average(total_votes / quorum) across all proposals in the selected range. */
   avg_quorum_fill_rate: number;
-  /** Addresses that voted on more than 50% of all proposals. */
+  /** Addresses that voted on more than 50% of all proposals in the selected range. */
   voter_retention: string[];
   /** Count of proposals per lifecycle state, powering the "by state" chart. */
   by_state: Record<ProposalSnapshot["state"], number>;
+  /** Time range the metrics were computed for (#682). */
+  time_range: AnalyticsTimeRange;
+  /** Participation over time, bucketed across the selected range (#682). */
+  participation_over_time: ParticipationPoint[];
+  /** Top voters by number of proposals voted on, within the selected range (#682). */
+  top_voters: Array<{ address: string; proposals_voted: number }>;
   computed_at: string;
 }
 
@@ -123,6 +160,8 @@ interface StreamAccumulator {
   proposalCount: number;
   /** per-state proposal counts */
   stateCounts: Record<ProposalSnapshot["state"], number>;
+  /** bucket index → { proposals, participation sum } for the time series */
+  participationBuckets: Map<number, { proposals: number; participationSum: number }>;
 }
 
 function createAccumulator(): StreamAccumulator {
@@ -134,10 +173,24 @@ function createAccumulator(): StreamAccumulator {
     voterProposalCounts: new Map(),
     proposalCount: 0,
     stateCounts: { Active: 0, Passed: 0, Rejected: 0, Executed: 0, Cancelled: 0 },
+    participationBuckets: new Map(),
   };
 }
 
-function accumulateRow(acc: StreamAccumulator, row: ProposalSnapshot): void {
+function accumulateRow(
+  acc: StreamAccumulator,
+  row: ProposalSnapshot,
+  totalHolders: number,
+  rangeStartMs: number,
+  rangeEndMs: number
+): void {
+  const finalisedMs = row.finalisedAt === null ? null : new Date(row.finalisedAt).getTime();
+  // Rows outside the selected range are skipped entirely so the accumulator
+  // stays bounded by the range rather than the full dataset (#682).
+  if (finalisedMs !== null && (finalisedMs < rangeStartMs || finalisedMs > rangeEndMs)) {
+    return;
+  }
+
   acc.proposalCount++;
   acc.uniqueVoterCounts.set(row.id, row.uniqueVoters.length);
   acc.quorums.set(row.id, row.quorum);
@@ -148,12 +201,28 @@ function accumulateRow(acc: StreamAccumulator, row: ProposalSnapshot): void {
   for (const voter of row.uniqueVoters) {
     acc.voterProposalCounts.set(voter, (acc.voterProposalCounts.get(voter) ?? 0) + 1);
   }
+
+  if (finalisedMs !== null) {
+    const span = Math.max(rangeEndMs - rangeStartMs, 1);
+    const rawIndex = Math.floor(((finalisedMs - rangeStartMs) / span) * PARTICIPATION_BUCKETS);
+    const bucketIndex = Math.min(Math.max(rawIndex, 0), PARTICIPATION_BUCKETS - 1);
+    const bucket = acc.participationBuckets.get(bucketIndex) ?? {
+      proposals: 0,
+      participationSum: 0,
+    };
+    bucket.proposals++;
+    bucket.participationSum += totalHolders > 0 ? row.uniqueVoters.length / totalHolders : 0;
+    acc.participationBuckets.set(bucketIndex, bucket);
+  }
 }
 
 function finaliseAccumulator(
   acc: StreamAccumulator,
   totalHolders: number,
-  now: Date
+  now: Date,
+  range: AnalyticsTimeRange,
+  rangeStartMs: number,
+  rangeEndMs: number
 ): GovernanceAnalytics {
   // participation_rate — uniqueVoters / totalHolders per proposal
   const participation_rate: Record<string, number> = {};
@@ -161,15 +230,14 @@ function finaliseAccumulator(
     participation_rate[id] = totalHolders > 0 ? count / totalHolders : 0;
   }
 
-  // pass_rate — passed / finalised over last 30 days
-  const cutoff = now.getTime() - ROLLING_WINDOW_MS;
+  // pass_rate — passed / finalised over the selected range
   let finalised = 0;
   let passed = 0;
   for (const [, meta] of acc.proposalMeta) {
     if (
       (meta.state === "Passed" || meta.state === "Rejected" || meta.state === "Executed") &&
       meta.finalisedAt !== null &&
-      new Date(meta.finalisedAt).getTime() >= cutoff
+      new Date(meta.finalisedAt).getTime() >= rangeStartMs
     ) {
       finalised++;
       if (meta.state === "Passed" || meta.state === "Executed") passed++;
@@ -195,12 +263,33 @@ function finaliseAccumulator(
     .map(([address]) => address)
     .sort();
 
+  // top_voters — highest proposal counts within the selected range
+  const top_voters = [...acc.voterProposalCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 10)
+    .map(([address, proposals_voted]) => ({ address, proposals_voted }));
+
+  // participation_over_time — fixed-size bucket series
+  const span = Math.max(rangeEndMs - rangeStartMs, 1);
+  const participation_over_time: ParticipationPoint[] = [];
+  for (let i = 0; i < PARTICIPATION_BUCKETS; i++) {
+    const bucket = acc.participationBuckets.get(i);
+    participation_over_time.push({
+      bucket_start: new Date(rangeStartMs + (span * i) / PARTICIPATION_BUCKETS).toISOString(),
+      proposals: bucket?.proposals ?? 0,
+      participation_rate: bucket && bucket.proposals > 0 ? bucket.participationSum / bucket.proposals : 0,
+    });
+  }
+
   return {
     participation_rate,
     pass_rate,
     avg_quorum_fill_rate,
     voter_retention,
     by_state: acc.stateCounts,
+    time_range: range,
+    participation_over_time,
+    top_voters,
     computed_at: now.toISOString(),
   };
 }
@@ -214,28 +303,37 @@ function finaliseAccumulator(
  * matching the resilience pattern used elsewhere in the backend (#38).
  */
 export async function getGovernanceAnalytics(
-  redisClient: MaybeRedisClient
+  redisClient: MaybeRedisClient,
+  timeRange: AnalyticsTimeRange = DEFAULT_TIME_RANGE
 ): Promise<GovernanceAnalytics> {
+  const range: AnalyticsTimeRange = timeRange in TIME_RANGE_MS || timeRange === "all"
+    ? timeRange
+    : DEFAULT_TIME_RANGE;
+  const cacheKey = cacheKeyForRange(range);
+
   if (redisClient?.isOpen) {
-    const cached = await redisClient.get(ANALYTICS_CACHE_KEY);
+    const cached = await redisClient.get(cacheKey);
     if (cached) {
       return JSON.parse(cached) as GovernanceAnalytics;
     }
   }
 
   const now = new Date();
+  const rangeEndMs = now.getTime();
+  const rangeMs = resolveRangeMs(range);
+  const rangeStartMs = rangeMs === null ? 0 : rangeEndMs - rangeMs;
   const totalHolders = await queryTotalTokenHolders();
 
   // Stream rows from the data source — no full result set in memory (#239)
   const acc = createAccumulator();
   for await (const row of streamProposalSnapshotsFromIndexer()) {
-    accumulateRow(acc, row);
+    accumulateRow(acc, row, totalHolders, rangeStartMs, rangeEndMs);
   }
 
-  const analytics = finaliseAccumulator(acc, totalHolders, now);
+  const analytics = finaliseAccumulator(acc, totalHolders, now, range, rangeStartMs, rangeEndMs);
 
   if (redisClient?.isOpen) {
-    await redisClient.setEx(ANALYTICS_CACHE_KEY, CACHE_TTL_SECONDS, JSON.stringify(analytics));
+    await redisClient.setEx(cacheKey, CACHE_TTL_SECONDS, JSON.stringify(analytics));
   }
 
   return analytics;
@@ -244,5 +342,9 @@ export async function getGovernanceAnalytics(
 /** Invalidates the analytics cache when new vote/finalise events are indexed. */
 export async function invalidateAnalyticsCache(redisClient: MaybeRedisClient): Promise<void> {
   if (!redisClient?.isOpen) return;
-  await redisClient.del(ANALYTICS_CACHE_KEY);
+  const keys = [
+    ANALYTICS_CACHE_KEY,
+    ...(["7d", "30d", "90d", "all"] as AnalyticsTimeRange[]).map(cacheKeyForRange),
+  ];
+  await redisClient.del(keys);
 }

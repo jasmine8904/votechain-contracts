@@ -4,6 +4,9 @@ name: Terraform – Staging
 # - Pull requests: run `terraform plan` and post the diff as a PR comment.
 # - Push to main (or manual dispatch): run `terraform apply` — gated on a
 #   manual approval via the GitHub Actions environment "staging-infra". (#267)
+# - Manual dispatch with `destroy: true`: run `terraform plan -destroy` then
+#   `terraform destroy` — gated on a manual approval via the protected
+#   environment "staging-infra-destroy". Destroys never run on push/merge. (#583)
 on:
   pull_request:
     paths:
@@ -14,6 +17,12 @@ on:
     paths:
       - 'infra/terraform/staging/**'
   workflow_dispatch:
+    inputs:
+      destroy:
+        description: 'Run terraform destroy against staging (requires manual approval)'
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: terraform-staging
@@ -22,6 +31,15 @@ concurrency:
 env:
   TF_VERSION: "1.8.5"
   TF_WORKING_DIR: infra/terraform/staging
+  # Remote state backend (S3) + DynamoDB state locking (#581).
+  # These are passed to `terraform init -backend-config=...` so the backend
+  # configuration lives in CI rather than being hard-coded in versions.tf.
+  TF_BACKEND_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+  TF_BACKEND_KEY: staging/terraform.tfstate
+  TF_BACKEND_REGION: us-east-1
+  TF_BACKEND_DYNAMODB_TABLE: ${{ vars.TF_LOCK_TABLE }}
+  TF_LOCK_TIMEOUT: "5m"
+=======
 
 jobs:
   # ── Plan (PRs only) ──────────────────────────────────────────────────────
@@ -47,9 +65,19 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region:            us-east-1
 
-      - name: terraform init
+      - name: terraform init (remote S3 backend + DynamoDB lock)
         working-directory: ${{ env.TF_WORKING_DIR }}
-        run: terraform init -input=false
+        run: |
+          if [ -z "$TF_BACKEND_BUCKET" ] || [ -z "$TF_BACKEND_DYNAMODB_TABLE" ]; then
+            echo "::error::Remote state backend is not configured (TF_STATE_BUCKET / TF_LOCK_TABLE repository variables are required)."
+            exit 1
+          fi
+          terraform init -input=false -reconfigure \
+            -backend-config="bucket=${TF_BACKEND_BUCKET}" \
+            -backend-config="key=${TF_BACKEND_KEY}" \
+            -backend-config="region=${TF_BACKEND_REGION}" \
+            -backend-config="dynamodb_table=${TF_BACKEND_DYNAMODB_TABLE}" \
+            -backend-config="encrypt=true"
 
       - name: terraform validate
         working-directory: ${{ env.TF_WORKING_DIR }}
@@ -59,9 +87,19 @@ jobs:
         id: plan
         working-directory: ${{ env.TF_WORKING_DIR }}
         run: |
-          terraform plan -input=false -no-color -out=tfplan 2>&1 | tee plan-output.txt
+          terraform plan -input=false -no-color -lock=true -lock-timeout="${TF_LOCK_TIMEOUT}" -out=tfplan 2>&1 | tee plan-output.txt
           echo "exitcode=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
         continue-on-error: true
+
+      - name: Fail if state lock could not be acquired
+        if: steps.plan.outputs.exitcode != '0'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          if grep -qiE 'Error acquiring the state lock|ConditionalCheckFailedException|state lock' plan-output.txt; then
+            echo "::error::Could not acquire the Terraform state lock in DynamoDB table '${TF_BACKEND_DYNAMODB_TABLE}'. Another apply/plan is in progress — concurrent applies are blocked."
+            exit 1
+          fi
+=======
 
       - name: Post plan as PR comment
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
@@ -123,7 +161,7 @@ jobs:
   # ── Apply (push to main + manual — requires approval) ───────────────────
   apply:
     name: terraform apply
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.destroy != true)
     runs-on: ubuntu-latest
     # The 'staging-infra' GitHub Actions environment has a required reviewer
     # configured, providing the manual approval gate required by #267.
@@ -147,18 +185,122 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region:            us-east-1
 
-      - name: terraform init
+      - name: terraform init (remote S3 backend + DynamoDB lock)
         working-directory: ${{ env.TF_WORKING_DIR }}
-        run: terraform init -input=false
+        run: |
+          if [ -z "$TF_BACKEND_BUCKET" ] || [ -z "$TF_BACKEND_DYNAMODB_TABLE" ]; then
+            echo "::error::Remote state backend is not configured (TF_STATE_BUCKET / TF_LOCK_TABLE repository variables are required)."
+            exit 1
+          fi
+          terraform init -input=false -reconfigure \
+            -backend-config="bucket=${TF_BACKEND_BUCKET}" \
+            -backend-config="key=${TF_BACKEND_KEY}" \
+            -backend-config="region=${TF_BACKEND_REGION}" \
+            -backend-config="dynamodb_table=${TF_BACKEND_DYNAMODB_TABLE}" \
+            -backend-config="encrypt=true"
 
       - name: terraform apply
+        id: apply
         working-directory: ${{ env.TF_WORKING_DIR }}
-        run: terraform apply -input=false -auto-approve
+        run: |
+          set -o pipefail
+          terraform apply -input=false -auto-approve -lock=true -lock-timeout="${TF_LOCK_TIMEOUT}" 2>&1 | tee apply-output.txt
+
+      - name: Fail if state lock could not be acquired
+        if: failure() && steps.apply.outcome == 'failure'
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          if grep -qiE 'Error acquiring the state lock|ConditionalCheckFailedException|state lock' apply-output.txt; then
+            echo "::error::Could not acquire the Terraform state lock in DynamoDB table '${TF_BACKEND_DYNAMODB_TABLE}'. Another apply is in progress — concurrent applies are blocked."
+            exit 1
+          fi
+=======
 
       - name: Publish apply summary
         if: always()
         run: |
           echo "## 🏗️ Terraform Staging Apply" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Status | ${{ job.status }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Commit | \`${{ github.sha }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Run | [View logs](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}) |" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Destroy (manual dispatch only — requires approval) ──────────────────
+  destroy:
+    name: terraform destroy
+    # Only ever runs on an explicit manual dispatch with destroy=true.
+    # Never triggered by push/merge, so destroys cannot run automatically. (#583)
+    if: github.event_name == 'workflow_dispatch' && inputs.destroy == true
+    runs-on: ubuntu-latest
+    # The 'staging-infra-destroy' environment must have required reviewers
+    # configured, providing the manual approval gate for destroys. (#583)
+    environment:
+      name: staging-infra-destroy
+      url: https://staging.votechain.example.com
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269ef065 # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4.0.2
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            us-east-1
+
+      - name: terraform init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init -input=false
+
+      - name: terraform plan -destroy
+        id: destroy_plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform plan -destroy -input=false -no-color -out=destroy.tfplan 2>&1 | tee destroy-plan-output.txt
+          echo "exitcode=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+        continue-on-error: true
+
+      - name: Publish destroy plan summary
+        if: always()
+        run: |
+          {
+            echo "## 💥 Terraform Staging Destroy Plan"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Plan status | ${{ steps.destroy_plan.outputs.exitcode == '0' && '✅ succeeded' || '❌ failed' }} |"
+            echo "| Commit | \`${{ github.sha }}\` |"
+            echo "| Run | [View logs](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}) |"
+            echo ""
+            echo "<details><summary>Show destroy plan</summary>"
+            echo ""
+            echo '```hcl'
+            head -c 60000 "${{ env.TF_WORKING_DIR }}/destroy-plan-output.txt" || true
+            echo '```'
+            echo ""
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail if destroy plan failed
+        if: steps.destroy_plan.outputs.exitcode != '0'
+        run: exit 1
+
+      - name: terraform destroy
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform destroy -input=false -auto-approve -no-color
+
+      - name: Publish destroy summary
+        if: always()
+        run: |
+          echo "## 💥 Terraform Staging Destroy" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
           echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"

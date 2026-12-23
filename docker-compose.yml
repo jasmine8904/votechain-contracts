@@ -44,10 +44,10 @@ services:
     logging: *default-logging
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
 
   # ── Indexer (#608) ──────────────────────────────────────────────────────
   # Shares Redis and Postgres with the backend so cache invalidation can be
@@ -120,9 +120,31 @@ services:
     logging: *default-logging
 
   redis:
-    image: redis:7-alpine@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     ports:
       - "6379:6379"
+    # ── Cache memory + eviction policy (#602) ───────────────────────────────
+    # Redis is used purely as a cache, so it must never grow unbounded and OOM
+    # the host. maxmemory caps the dataset at 256mb and allkeys-lru evicts the
+    # least-recently-used keys (including hot keys that have gone cold) once
+    # the cap is reached, keeping the working set resident.
+    #
+    # Persistence policy: the cache tolerates losing its entire contents on a
+    # restart (everything is re-populated from the backend on demand), so we
+    # disable both RDB snapshots (--save "") and the AOF (--appendonly no).
+    # This avoids fork/fsync stalls and keeps restarts fast. If the data-loss
+    # tolerance ever tightens, switch to a short RDB interval, e.g.
+    #   --save "900 1" --save "300 10" --appendonly no
+    command:
+      - redis-server
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --save
+      - ""
+      - --appendonly
+      - "no"
     logging: *default-logging
     healthcheck:
       # Confirm Redis is accepting connections before dependent services start.
@@ -137,7 +159,12 @@ services:
       start_period: 3s
 
   stellar-node:
-    image: stellar/quickstart:latest@sha256:4f8dfd693deba57fddef7f0bc722e4782c2e606c8675e3adc5438cebae249295
+    # Pinned to an explicit quickstart release (not :latest) so an upstream
+    # image change cannot silently break local dev (#604). The digest is kept
+    # for reproducibility. To bump the version, follow the upgrade runbook in
+    # docs/runbooks/stellar-quickstart-upgrade.md and update both the tag and
+    # the digest together.
+    image: stellar/quickstart:v23.0.1@sha256:4f8dfd693deba57fddef7f0bc722e4782c2e606c8675e3adc5438cebae249295
     ports:
       - "8000:8000"
     environment:
@@ -163,6 +190,7 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    logging: *default-logging
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
       interval: 10s
@@ -185,6 +213,13 @@ services:
     depends_on:
       prometheus:
         condition: service_healthy
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
 
 volumes:
   cargo-cache:

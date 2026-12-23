@@ -5,10 +5,18 @@ on:
     branches: [main]
     paths:
       - 'frontend/**'
+      - 'scripts/rotate-admin.sh'
+      - 'contracts/governance/**'
+      - 'tests/e2e/**'
+      - '.github/workflows/e2e.yml'
   push:
     branches: [main]
     paths:
       - 'frontend/**'
+      - 'scripts/rotate-admin.sh'
+      - 'contracts/governance/**'
+      - 'tests/e2e/**'
+      - '.github/workflows/e2e.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -67,3 +75,61 @@ jobs:
           name: visual-snapshots-actual-${{ matrix.project }}
           path: frontend/e2e/snapshots/
           retention-days: 14
+
+  admin-key-rotation-e2e:
+    name: Admin Key Rotation E2E (testnet)
+    runs-on: ubuntu-latest
+    # Skip when testnet secrets are unavailable (e.g. forked PRs).
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check testnet secrets availability
+        id: secrets_check
+        env:
+          TESTNET_ADMIN_SECRET: ${{ secrets.TESTNET_ADMIN_SECRET }}
+          TESTNET_NEW_ADMIN_SECRET: ${{ secrets.TESTNET_NEW_ADMIN_SECRET }}
+          TESTNET_SOURCE_SECRET: ${{ secrets.TESTNET_SOURCE_SECRET }}
+        run: |
+          if [ -z "$TESTNET_ADMIN_SECRET" ] || [ -z "$TESTNET_NEW_ADMIN_SECRET" ] || [ -z "$TESTNET_SOURCE_SECRET" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Testnet secrets unavailable; skipping admin key rotation E2E."
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Stellar CLI
+        if: steps.secrets_check.outputs.available == 'true'
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/stellar/stellar-cli/main/install.sh | bash -s -- --version latest
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Configure testnet identities
+        if: steps.secrets_check.outputs.available == 'true'
+        env:
+          TESTNET_ADMIN_SECRET: ${{ secrets.TESTNET_ADMIN_SECRET }}
+          TESTNET_NEW_ADMIN_SECRET: ${{ secrets.TESTNET_NEW_ADMIN_SECRET }}
+          TESTNET_SOURCE_SECRET: ${{ secrets.TESTNET_SOURCE_SECRET }}
+        run: |
+          stellar keys add admin --secret-key "$TESTNET_ADMIN_SECRET" --overwrite
+          stellar keys add new-admin --secret-key "$TESTNET_NEW_ADMIN_SECRET" --overwrite
+          stellar keys add source --secret-key "$TESTNET_SOURCE_SECRET" --overwrite
+          stellar network add testnet \
+            --rpc-url https://soroban-testnet.stellar.org \
+            --network-passphrase "Test SDF Network ; September 2015" \
+            --overwrite
+          stellar network use testnet
+
+      - name: Run admin key rotation E2E test
+        if: steps.secrets_check.outputs.available == 'true'
+        env:
+          STELLAR_NETWORK: testnet
+          ADMIN_IDENTITY: admin
+          NEW_ADMIN_IDENTITY: new-admin
+          SOURCE_IDENTITY: source
+          GOVERNANCE_CONTRACT_ID: ${{ secrets.TESTNET_GOVERNANCE_CONTRACT_ID }}
+        run: |
+          chmod +x scripts/rotate-admin.sh tests/e2e/rotate-admin.test.sh
+          bash tests/e2e/rotate-admin.test.sh

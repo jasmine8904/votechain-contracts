@@ -137,3 +137,39 @@ OtterSec was engaged to perform a full manual security review of the governance 
 | OTT-004 | Informational | `unwrap_or` defaults in storage helpers | Accepted (KI-004) |
 
 All critical and high severity findings were remediated prior to mainnet deployment. See [AUDIT.md](../../AUDIT.md#sec-001-formal-audit-report) for the full report.
+
+---
+
+## Contributor Audit-Scope Checklist
+
+Every pull request that touches an in-scope file must complete the **Audit Scope Checklist** section of the PR template (`.github/PULL_REQUEST_TEMPLATE.md`). Contributors self-assess against the focus areas above before requesting review, and reviewers must confirm each item is addressed before approving.
+
+### Mapping of focus areas to checklist items and SEC docs
+
+| # | Focus area | PR checklist item | Relevant SEC docs |
+|---|------------|-------------------|-------------------|
+| 1 | Access control | Auth-first: `require_auth` is called on every state-mutating entry point with the correct signer; admin-only functions reject non-admin callers | [SECURITY.md](../../SECURITY.md), [AUDIT.md](../../AUDIT.md#sec-001-formal-audit-report) (OTT-003) |
+| 2 | Vote integrity | Double-vote guard (`has_voted` / `mark_voted`) cannot be bypassed; vote weight is read from the token contract | [AUDIT.md](../../AUDIT.md#sec-001-formal-audit-report) (OTT-001, SEC-020) |
+| 3 | Arithmetic safety | All arithmetic uses `checked_*`; overflow/underflow paths are handled and tested | [SECURITY.md](../../SECURITY.md) |
+| 4 | Proposal lifecycle | State transitions are exhaustive; terminal states (Passed, Rejected, Executed, Cancelled) cannot be re-entered | [AUDIT.md](../../AUDIT.md#sec-001-formal-audit-report) |
+| 5 | Initialisation guard | `is_initialized` prevents re-initialisation and fires before any auth check | [SECURITY.md](../../SECURITY.md) |
+| 6 | Storage key collisions | `DataKey` / `TokenDataKey` variants cannot collide across proposals or voters | [AUDIT.md](../../AUDIT.md#sec-001-formal-audit-report) |
+| 7 | Cross-contract trust | Governance's reliance on the token contract's `balance` return value is reviewed, including malicious/buggy token impact | [AUDIT.md](../../AUDIT.md#sec-001-formal-audit-report) (OTT-001) |
+| 8 | Event correctness | Emitted events accurately reflect state transitions and cannot be spoofed | [SECURITY.md](../../SECURITY.md) |
+
+### Zero-address and reentrancy checks
+
+The PR template also requires explicit confirmation of:
+
+- **Zero-address checks** — any address parameter (admin, token, recipient, spender) is validated against the zero/invalid address before use.
+- **Reentrancy** — cross-contract calls (e.g. token `balance` / `transfer`) do not leave state inconsistent if re-entered; state is updated before external calls where applicable.
+
+### Reviewer responsibilities
+
+Reviewers must verify that:
+
+1. The checklist section is present and fully completed (no unchecked items left unexplained).
+2. Each checked item is backed by code or tests in the diff.
+3. Any deviation from the audit scope is called out in the PR description and linked to the relevant SEC doc.
+
+See [SECURITY.md](../../SECURITY.md) for the disclosure process and [AUDIT.md](../../AUDIT.md#sec-001-formal-audit-report) for the full audit report and finding references.
