@@ -114,6 +114,7 @@ const VALID_OPERATIONS = new Set<string>([
   "transfer_admin",
   "pause",
   "unpause",
+  "rotate_key",
 ]);
 
 /**
@@ -210,6 +211,8 @@ router.get(
 );
 
 // Re-export for consumers that need the set of recognised admin event topics.
+// Includes the dashboard-driven operations (pause/unpause, transfer_admin,
+// rotate_key) so their emitted audit events are queryable and filterable.
 export { ADMIN_EVENT_TOPICS };
 
 export default router;

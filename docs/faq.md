@@ -95,6 +95,26 @@ A: Yes. Call `get_proposal(proposal_id)` to read the full proposal state, or `ha
 
 ---
 
+## Common errors and wallet troubleshooting
+
+**Q: The app says my wallet is not connected. What should I do?**  
+**Cause:** Freighter is not installed in the browser, the extension is locked, or the site has not been granted access to the account.  
+**Fix:** Install the [Freighter](https://freighter.app) extension, unlock it, then click **Connect** in the app and approve the access request in the Freighter popup. If you previously denied access, open Freighter → Settings → Connected sites, remove the app, and connect again.
+
+**Q: My vote transaction was reverted. Why?**  
+**Cause:** The contract rejected the call and returned one of the error codes listed in the [Errors](#errors) section — most commonly `102 AlreadyVoted` (this address already voted on the proposal), `103 ProposalExpired` (the voting period has ended), `104 InsufficientStake` (the address holds no governance tokens), or `105 InvalidStatus` (the proposal is not Active).  
+**Fix:** Look up the error code in the table above, then check the proposal state with `get_proposal(proposal_id)` and your vote status with `has_voted(proposal_id, voter)` before retrying. Only retry if the proposal is still Active and you have not already voted.
+
+**Q: I get a network mismatch error when connecting or voting.**  
+**Cause:** Freighter is set to a different Stellar network than the one the app is configured for via `VITE_STELLAR_NETWORK` (for example, Freighter is on Mainnet while the app targets Testnet, or vice versa).  
+**Fix:** Open Freighter → Settings → Network, switch to the network matching `VITE_STELLAR_NETWORK`, then disconnect and reconnect your wallet in the app so the correct account and network are used.
+
+**Q: Freighter signing fails or the signature request never completes.**  
+**Cause:** The signing request was rejected in the extension, the Freighter popup timed out or was closed before you approved it, or the connected address is malformed/not a valid Stellar public key.  
+**Fix:** Retry the action and approve the request in the Freighter popup before it times out. If it keeps failing, check that the site is allowed in Freighter → Settings → Connected sites, confirm the connected address is a valid `G...` public key, and disconnect then reconnect the wallet.
+
+---
+
 ## Integration
 
 > Tip: use Ctrl+F / Cmd+F to search this page. Have a question that isn't answered here? Open a PR adding it to this section using the [PR template](../.github/PULL_REQUEST_TEMPLATE.md) — community-contributed questions are welcome.
