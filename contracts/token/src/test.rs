@@ -761,3 +761,70 @@ fn test_stake_already_staked_reverts() {
 }
 
 // ── end SC-017 ────────────────────────────────────────────────────────────────
+
+// ---------------------------------------------------------------------------
+// #650: Reentrancy regression test for transfer_from
+// ---------------------------------------------------------------------------
+
+/// Malicious receiver contract that attempts to re-enter `transfer_from` on the
+/// token contract while the outer `transfer_from` is still in flight.
+///
+/// The token contract invokes `on_receive` on the receiver (a hooks-like flow)
+/// after crediting the receiver's balance. A vulnerable implementation that
+/// checks/decrements the allowance after this callback would let the nested
+/// call spend the same allowance a second time.
+mod malicious_receiver {
+    use soroban_sdk::{contract, contractimpl, Address, Env};
+
+    #[contract]
+    pub struct MaliciousReceiver;
+
+    #[contractimpl]
+    impl MaliciousReceiver {
+        /// Called by the token contract during a transfer to this receiver.
+        /// Attempts a nested `transfer_from` using the same owner/spender pair.
+        pub fn on_receive(
+            env: Env,
+            token: Address,
+            spender: Address,
+            owner: Address,
+            amount: i128,
+        ) {
+            let client = crate::TokenContractClient::new(&env, &token);
+            // Nested reentrant call: must be rejected by the reentrancy guard
+            // (or fail because the allowance was already consumed).
+            let _ = client.try_transfer_from(&spender, &owner, &env.current_contract_address(), &amount);
+        }
+    }
+}
+
+/// #650: A malicious receiver cannot double-spend an allowance via reentrancy.
+///
+/// NOTE: This test MUST fail if the reentrancy protection in `transfer_from`
+/// is removed — the nested `transfer_from` would then succeed and the
+/// allowance would be decremented twice (or the receiver would receive the
+/// amount twice).
+#[test]
+fn test_transfer_from_reentrancy_cannot_double_spend_allowance() {
+    let (env, c) = setup();
+    let admin = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let receiver_id = env.register(malicious_receiver::MaliciousReceiver, ());
+    let receiver = Address::from_contract_id(&receiver_id);
+
+    c.initialize(&admin, &1_000);
+    let expiry = env.ledger().sequence() + 1_000;
+    c.approve(&admin, &spender, &500, &expiry);
+
+    // Outer transfer_from triggers the receiver's on_receive hook, which
+    // attempts a nested transfer_from of the same amount.
+    c.transfer_from(&spender, &admin, &receiver, &200);
+
+    // The outer call succeeded and the allowance was decremented exactly once.
+    assert_eq!(c.balance(&receiver), 200);
+    assert_eq!(c.balance(&admin), 800);
+    assert_eq!(c.allowance(&admin, &spender), 300);
+
+    // The nested reentrant call must not have moved any additional funds.
+    assert_eq!(c.balance(&receiver), 200);
+}

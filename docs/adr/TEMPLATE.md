@@ -28,5 +28,6 @@ List the outcomes — both positive and negative — of this decision:
 ## Checklist (remove before merging)
 
 - [ ] Status is set to `Proposed` initially; update to `Accepted` after review
-- [ ] ADR is linked in `docs/adr/README.md`
-- [ ] If this decision supersedes an older ADR, mark the older one `Superseded by ADR-NNN`
+- [ ] Date is set to the date the ADR was created (`YYYY-MM-DD`)
+- [ ] ADR is added to the index table in `docs/adr/README.md` with its number, title, status, and date
+- [ ] If this decision supersedes an older ADR, mark the older one `Superseded by ADR-NNN` and update its row in the index table

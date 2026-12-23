@@ -6,20 +6,29 @@ This document catalogs all on-chain storage keys and core data structures used b
 
 ### Storage Key Enum: `DataKey`
 
-| Key | Payload Type | Storage Tier | Purpose |
-|---|---|---|---|
-| `Proposal(u64)` | `Proposal` | Persistent | Stores proposal record by proposal ID. |
-| `ProposalCount` | `u64` | Instance | Monotonic counter for next proposal ID. |
-| `HasVoted(u64, Address)` | `bool` | Persistent | Fast flag for duplicate-vote checks per proposal + voter. |
-| `VoteRecord(u64, Address)` | `VoteRecord` | Persistent | Stores full vote choice + vote weight for auditability. |
-| `VoterSnapshot(u64, Address)` | `i128` | Persistent | Stores token-balance snapshot at vote time per voter/proposal. |
-| `LastProposal(Address)` | `u64` | Persistent | Stores last proposal timestamp per proposer for cooldown checks. |
-| `Admin` | `Address` | Instance | Governance admin account. |
-| `VotingToken` | `Address` | Instance | Token contract used for vote weight and proposal threshold checks. |
-| `MinProposalBalance` | `i128` | Instance | Minimum token balance required to create a proposal. |
-| `ProposalCooldown` | `u64` | Instance | Cooldown in seconds between proposals per proposer. |
-| `Version` | `(u32, u32, u32)` | Instance | Contract semantic version tuple `(major, minor, patch)`. |
-| `ContractState` | `ContractState` | Instance | Governance contract lifecycle state. |
+Every variant of `DataKey` in `contracts/governance/src/storage.rs` is listed below. "TTL" describes the expiry behaviour of the entry: **Instance** entries live for the lifetime of the contract instance and are never bumped individually; **Persistent** entries expire unless extended; **Temporary** entries expire at the end of their TTL and are never bumped by this contract. Where a persistent key is bumped, the constants are `TTL_MIN_LEDGERS = 2_592_000` (30 days, bump threshold) and `TTL_MAX_LEDGERS = 3_110_400` (36 days, extend-to target) — see [TTL Bump Strategy](#ttl-bump-strategy-issue-43).
+
+| Key | Payload Type | Storage Tier | TTL Behavior | Read By | Written By | Purpose |
+|---|---|---|---|---|---|---|
+| `Proposal(u64)` | `Proposal` | Persistent | Bumped on every read and write via `extend_ttl(key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS)` (threshold 2,592,000 ledgers, extend to 3,110,400 ledgers). | `load_proposal` (called by `get_proposal`, `cast_vote`, `finalise`, `execute`, `cancel`) | `save_proposal` (called by `create_proposal`, `cast_vote`, `finalise`, `execute`, `cancel`) | Stores proposal record by proposal ID. |
+| `ProposalCount` | `u64` | Instance | Instance lifetime; no per-key bump. | `create_proposal` (to allocate the next ID), `get_proposal_count` | `create_proposal` (incremented after a successful create) | Monotonic counter for next proposal ID. |
+| `HasVoted(u64, Address)` | `bool` | Persistent | Not bumped by this contract; relies on the proposal's own TTL window. | `cast_vote` (duplicate-vote check) | `cast_vote` (set to `true` after a vote is recorded) | Fast flag for duplicate-vote checks per proposal + voter. |
+| `VoteRecord(u64, Address)` | `VoteRecord` | Persistent | Not bumped by this contract; relies on the proposal's own TTL window. | `get_vote_record` (audit/query helper) | `cast_vote` | Stores full vote choice + vote weight for auditability. |
+| `VoterSnapshot(u64, Address)` | `i128` | Persistent | Not bumped by this contract; relies on the proposal's own TTL window. | `cast_vote` (weight lookup), `get_voter_snapshot` | `cast_vote` (snapshot taken on first vote) | Stores token-balance snapshot at vote time per voter/proposal. |
+| `LastProposal(Address)` | `u64` | Persistent | Not bumped by this contract; cooldown is short-lived relative to the default persistent TTL. | `create_proposal` (cooldown check) | `create_proposal` (records the creation timestamp) | Stores last proposal timestamp per proposer for cooldown checks. |
+| `Admin` | `Address` | Instance | Instance lifetime; no per-key bump. | `require_admin`, `get_admin`, `initialize` (guard against re-init) | `initialize`, `set_admin` | Governance admin account. |
+| `VotingToken` | `Address` | Instance | Instance lifetime; no per-key bump. | `create_proposal`, `cast_vote`, `get_voting_token` | `initialize`, `set_voting_token` | Token contract used for vote weight and proposal threshold checks. |
+| `MinProposalBalance` | `i128` | Instance | Instance lifetime; no per-key bump. | `create_proposal`, `get_min_proposal_balance` | `initialize`, `set_min_proposal_balance` | Minimum token balance required to create a proposal. |
+| `ProposalCooldown` | `u64` | Instance | Instance lifetime; no per-key bump. | `create_proposal`, `get_proposal_cooldown` | `initialize`, `set_proposal_cooldown` | Cooldown in seconds between proposals per proposer. |
+| `Version` | `(u32, u32, u32)` | Instance | Instance lifetime; no per-key bump. | `version` | `initialize` | Contract semantic version tuple `(major, minor, patch)`. |
+| `ContractState` | `ContractState` | Instance | Instance lifetime; no per-key bump. | `initialize` (re-init guard), `get_contract_state`, all mutating entry points via state guard | `initialize` (sets `Ready`) | Governance contract lifecycle state. |
+| `Delegation(Address)` | `Address` | Persistent | Not bumped by this contract; delegates must re-delegate if the entry expires. | `get_delegate`, `cast_vote` (delegated weight resolution) | `delegate`, `revoke_delegation` (removes the entry) | Maps a delegator address to the address currently voting on its behalf. |
+| `MultisigAdmins` | `Vec<Address>` | Instance | Instance lifetime; no per-key bump. | `require_multisig_admin`, `get_multisig_admins` | `initialize`, `set_multisig_admins` | Ordered set of addresses authorised to co-sign admin actions. |
+| `MultisigThreshold` | `u32` | Instance | Instance lifetime; no per-key bump. | `require_multisig_admin`, `get_multisig_threshold` | `initialize`, `set_multisig_threshold` | Number of admin signatures required to approve a pending action. |
+| `PendingAction(u64)` | `PendingAction` | Persistent | Not bumped by this contract; pending actions expire with the default persistent TTL and must be re-proposed if evicted. | `get_pending_action`, `approve_action`, `execute_action`, `cancel_action` | `propose_action`, `approve_action` (appends approver), `execute_action` / `cancel_action` (removes the entry) | Stores a multi-sig admin action awaiting approvals. |
+| `PendingActionCount` | `u64` | Instance | Instance lifetime; no per-key bump. | `propose_action` (to allocate the next ID), `get_pending_action_count` | `propose_action` (incremented after a successful proposal) | Monotonic counter for pending multi-sig action IDs. |
+
+> **Migration note:** `Proposal`, `HasVoted`, `VoteRecord`, `VoterSnapshot`, `LastProposal`, `Delegation` and `PendingAction` are persistent and therefore subject to state expiration. Only `Proposal(u64)` is actively bumped; any migration or upgrade script that reads the other persistent keys must account for entries that may already have been evicted.
 
 ### Structs
 
@@ -92,13 +101,18 @@ This document catalogs all on-chain storage keys and core data structures used b
 
 ### Storage Key Enum: `TokenDataKey`
 
-| Key | Payload Type | Storage Tier | Purpose |
-|---|---|---|---|
-| `Balance(Address)` | `i128` | Persistent | Token balance per holder address. |
-| `Allowance(Address, Address)` | `i128` | Temporary | Spending allowance from owner to spender. |
-| `TotalSupply` | `i128` | Instance | Aggregate circulating token supply. |
-| `Admin` | `Address` | Instance | Token admin address (mint/burn/admin operations). |
-| `Version` | `(u32, u32, u32)` | Instance | Contract semantic version tuple `(major, minor, patch)`. |
+Every variant of `TokenDataKey` in `contracts/token/src/storage.rs` is listed below. The token contract does not currently bump any persistent key; persistent entries rely on the default persistent TTL and temporary entries expire at the end of their own TTL.
+
+| Key | Payload Type | Storage Tier | TTL Behavior | Read By | Written By | Purpose |
+|---|---|---|---|---|---|---|
+| `Balance(Address)` | `i128` | Persistent | Not bumped; expires with the default persistent TTL unless the entry is rewritten. | `balance`, `transfer`, `transfer_from`, `mint`, `burn`, `stake`, `unstake` | `initialize` (optional initial mint), `transfer`, `transfer_from`, `mint`, `burn`, `stake`, `unstake` | Token balance per holder address. |
+| `Allowance(Address, Address)` | `i128` | Temporary | Temporary entry; expires at the end of its TTL and is never bumped. Spenders must be re-approved after expiry. | `allowance`, `transfer_from`, `burn_from` | `approve` (sets/overwrites), `transfer_from` / `burn_from` (decrements) | Spending allowance from owner to spender. |
+| `TotalSupply` | `i128` | Instance | Instance lifetime; no per-key bump. | `total_supply`, `mint`, `burn` | `initialize`, `mint` (increments), `burn` (decrements) | Aggregate circulating token supply. |
+| `Admin` | `Address` | Instance | Instance lifetime; no per-key bump. | `require_admin`, `get_admin`, `initialize` (guard against re-init) | `initialize`, `set_admin` | Token admin address (mint/burn/admin operations). |
+| `Version` | `(u32, u32, u32)` | Instance | Instance lifetime; no per-key bump. | `version` | `initialize` | Contract semantic version tuple `(major, minor, patch)`. |
+| `StakeRecord(Address)` | `StakeRecord` | Persistent | Not bumped; expires with the default persistent TTL unless the holder re-stakes or unstakes. | `get_stake`, `stake`, `unstake`, `claim_rewards` | `stake` (creates/updates), `unstake` (updates or removes), `claim_rewards` (resets accrued rewards) | Per-holder staking position (amount and accrued rewards). |
+
+> **Migration note:** `Allowance` entries are temporary and may vanish between upgrades; migrations must not assume an allowance still exists. `Balance` and `StakeRecord` are persistent and may be evicted if untouched for the default persistent TTL.
 
 ### Enums
 
@@ -117,6 +131,15 @@ This document catalogs all on-chain storage keys and core data structures used b
 - Instance keys are singleton config/state values.
 - Persistent keys hold long-lived per-entity state.
 - Temporary keys are used for short-lived allowances.
+
+### Cross-check Against `storage.rs`
+
+The tables above are maintained by hand and must be re-verified whenever either storage module changes:
+
+- `contracts/governance/src/storage.rs` — `DataKey` variants: `Proposal`, `ProposalCount`, `HasVoted`, `VoteRecord`, `VoterSnapshot`, `LastProposal`, `Admin`, `VotingToken`, `MinProposalBalance`, `ProposalCooldown`, `Version`, `ContractState`, `Delegation`, `MultisigAdmins`, `MultisigThreshold`, `PendingAction`, `PendingActionCount`.
+- `contracts/token/src/storage.rs` — `TokenDataKey` variants: `Balance`, `Allowance`, `TotalSupply`, `Admin`, `Version`, `StakeRecord`.
+
+When adding a variant, add a row to the matching table with its tier, TTL behavior, and the functions that read and write it. When removing or renaming a variant, update the row in the same change.
 
 ## TTL Bump Strategy (Issue #43)
 
