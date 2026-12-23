@@ -1,0 +1,67 @@
+name: Update Visual Regression Baselines
+
+on:
+  workflow_dispatch:
+    inputs:
+      browser:
+        description: 'Browser to update baselines for'
+        required: false
+        default: 'chromium'
+        type: choice
+        options:
+          - chromium
+          - firefox
+          - webkit
+
+jobs:
+  update-baselines:
+    name: Update visual baselines (${{ inputs.browser }})
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Install Playwright browser (${{ inputs.browser }})
+        run: npx playwright install --with-deps ${{ inputs.browser }}
+
+      - name: Update visual regression snapshots
+        run: npx playwright test e2e/visual-regression.spec.ts --update-snapshots --project=${{ inputs.browser }}
+        env:
+          CI: true
+
+      - name: Commit updated snapshots
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add frontend/e2e/snapshots/
+          git diff --quiet --cached || git commit -m "chore(visual): update visual regression baselines [skip ci]"
+        working-directory: ${{ github.workspace }}
+
+      - name: Push changes
+        run: git push origin HEAD:${{ github.ref }}
+        working-directory: ${{ github.workspace }}
+
+      - name: Upload updated snapshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: updated-visual-baselines
+          path: frontend/e2e/snapshots/
+          retention-days: 14

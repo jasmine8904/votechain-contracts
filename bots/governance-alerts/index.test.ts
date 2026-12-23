@@ -279,6 +279,103 @@ describe("tick() deduplication", () => {
 });
 
 // ---------------------------------------------------------------------------
+// New proposal detection + Discord notification (#629)
+// ---------------------------------------------------------------------------
+
+describe("tick() new proposal notification (#629)", () => {
+  /** Build a fetch mock that serves a sequence of proposal lists, then webhook OK. */
+  function mockFetchSequence(
+    proposalLists: ReturnType<typeof mockProposal>[][]
+  ) {
+    let pollIndex = 0;
+    return jest.fn().mockImplementation((url: string) => {
+      if (typeof url === "string" && url.includes("discord.com")) {
+        return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("") });
+      }
+      const list = proposalLists[Math.min(pollIndex, proposalLists.length - 1)];
+      pollIndex += 1;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve(list),
+      });
+    });
+  }
+
+  test("detects a new proposal and posts exactly one Discord notification", async () => {
+    const newProposal = mockProposal({ id: 99, title: "Fund Public Goods", state: "active" });
+    const mockFetch = mockFetchSequence([[], [newProposal]]);
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    await tick(); // initial empty poll — seeds cache
+    await tick(); // new proposal appears
+
+    const webhookCalls = mockFetch.mock.calls.filter((c: unknown[]) =>
+      typeof c[0] === "string" && c[0].includes("discord.com")
+    );
+    expect(webhookCalls).toHaveLength(1);
+
+    // Notification is posted to the configured mock webhook URL
+    expect(webhookCalls[0][0]).toBe(MOCK_WEBHOOK);
+
+    const init = webhookCalls[0][1] as { method?: string; headers?: Record<string, string>; body: string };
+    expect(init.method).toBe("POST");
+    const contentTypeKey = Object.keys(init.headers ?? {}).find(
+      (k) => k.toLowerCase() === "content-type"
+    );
+    expect(contentTypeKey).toBeDefined();
+    expect(init.headers?.[contentTypeKey as string]).toContain("application/json");
+
+    const body = JSON.parse(init.body) as { content: string };
+    expect(body.content).toContain("New proposal created");
+    expect(body.content).toContain("#99");
+    expect(body.content).toContain("Fund Public Goods");
+  });
+
+  test("re-polling the same proposal list does not send duplicate notifications", async () => {
+    const newProposal = mockProposal({ id: 99, title: "Fund Public Goods", state: "active" });
+    const mockFetch = mockFetchSequence([[], [newProposal], [newProposal]]);
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    await tick(); // initial empty poll
+    await tick(); // new proposal appears — one notification
+    await tick(); // same list again — no new notification
+
+    const webhookCalls = mockFetch.mock.calls.filter((c: unknown[]) =>
+      typeof c[0] === "string" && c[0].includes("discord.com")
+    );
+    expect(webhookCalls).toHaveLength(1);
+  });
+
+  test("dedupe state does not leak between tests after resetForTesting()", async () => {
+    const newProposal = mockProposal({ id: 99, title: "Fund Public Goods", state: "active" });
+    const mockFetch = mockFetchSequence([[], [newProposal]]);
+    global.fetch = mockFetch as unknown as typeof fetch;
+
+    await tick();
+    await tick();
+
+    const webhookCalls = mockFetch.mock.calls.filter((c: unknown[]) =>
+      typeof c[0] === "string" && c[0].includes("discord.com")
+    );
+    expect(webhookCalls).toHaveLength(1);
+
+    // Reset and re-run the same scenario — the proposal should be detected again
+    resetForTesting();
+    const mockFetch2 = mockFetchSequence([[], [newProposal]]);
+    global.fetch = mockFetch2 as unknown as typeof fetch;
+
+    await tick();
+    await tick();
+
+    const webhookCalls2 = mockFetch2.mock.calls.filter((c: unknown[]) =>
+      typeof c[0] === "string" && c[0].includes("discord.com")
+    );
+    expect(webhookCalls2).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Subscriptions — #687 AC: subscribe to proposals/tags, per-user opt-in
 // ---------------------------------------------------------------------------
 

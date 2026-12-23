@@ -10,12 +10,31 @@
 # `propose` is signed by the current admin key and emits the on-chain
 # `admin_transfer_proposed` (admprop) audit event. `accept` is signed by the
 # nominee and must be executed within the window (default 48h).
+#
+# Secrets-deletion policy (SEC-006 / #654):
+#   After `accept`, the old admin key is only *superseded*, not revoked. It
+#   remains usable for a documented grace period (default 48h, matching the
+#   transfer window) so in-flight operations can settle. Once the grace period
+#   has elapsed the old key MUST be revoked, not merely archived:
+#     NETWORK=testnet CONTRACT_ID=C... OLD_ADMIN_IDENTITY=<identity> \
+#       ./scripts/rotate-admin.sh revoke
+#   `revoke` records the old admin key as revoked in the local revocation
+#   ledger (REVOCATION_LEDGER, default .secrets-revocations.log) and, when
+#   REVOKE_ONCHAIN=1, submits the on-chain revocation so old JWT/API keys
+#   derived from it fail after the grace period. Run it from the SEC-006
+#   runbook's "Revocation" step; see docs/runbooks for the full procedure.
+#
+# Non-interactive / CI mode: set ROTATE_ADMIN_ASSUME_YES=1 to bypass the
+# interactive confirmation prompts.
 set -euo pipefail
 
 NETWORK="${NETWORK:-testnet}"
 CONFIG="config/${NETWORK}.toml"
 STEP="${1:-}"
 WINDOW_SECS="${2:-0}"   # 0 = contract default (48h)
+GRACE_SECS="${GRACE_SECS:-172800}"   # documented grace period before revocation (48h)
+REVOCATION_LEDGER="${REVOCATION_LEDGER:-.secrets-revocations.log}"
+REVOKE_ONCHAIN="${REVOKE_ONCHAIN:-0}"
 
 die() { echo "Error: $*" >&2; exit 1; }
 
@@ -62,6 +81,11 @@ check_funded() {
 
 confirm() {
   local prompt="$1" expected="$2" answer
+  # Non-interactive / CI mode: set ROTATE_ADMIN_ASSUME_YES=1 to skip the prompt.
+  if [[ "${ROTATE_ADMIN_ASSUME_YES:-}" == "1" ]]; then
+    echo "$prompt<assumed yes via ROTATE_ADMIN_ASSUME_YES>"
+    return 0
+  fi
   read -r -p "$prompt" answer
   [[ "$answer" == "$expected" ]] || die "confirmation mismatch — aborting"
 }
@@ -105,9 +129,50 @@ case "$STEP" in
 
     invoke "$NEW_ADMIN_IDENTITY" accept_admin_transfer --new_admin "$new_addr"
     echo "✓ Accepted. An 'admxfer' event was emitted; $new_addr is now admin."
-    echo "  Next: archive/revoke the old admin key material (see SEC-006 runbook)."
+    echo "  The old admin key is SUPERSEDED, not yet revoked. It stays valid for a"
+    echo "  grace period of ${GRACE_SECS}s. After that, revoke it (do not just archive):"
+    echo "    NETWORK=$NETWORK CONTRACT_ID=$CONTRACT_ID OLD_ADMIN_IDENTITY=<old identity> \\"
+    echo "      $0 revoke"
+    echo "  See the SEC-006 runbook 'Revocation' step."
+    ;;
+
+  revoke)
+    [[ -n "${OLD_ADMIN_IDENTITY:-}" ]] || die "OLD_ADMIN_IDENTITY (stellar identity of the rotated-out admin) must be set"
+    old_addr=$(stellar keys address "$OLD_ADMIN_IDENTITY") || die "unknown identity '$OLD_ADMIN_IDENTITY'"
+
+    # Refuse to revoke the key that is still the active admin.
+    if [[ -n "${NEW_ADMIN_IDENTITY:-}" ]]; then
+      new_addr=$(stellar keys address "$NEW_ADMIN_IDENTITY") || die "unknown identity '$NEW_ADMIN_IDENTITY'"
+      [[ "$old_addr" != "$new_addr" ]] || die "OLD_ADMIN_IDENTITY is the current admin — refusing to revoke"
+    fi
+
+    echo
+    echo "About to REVOKE rotated-out admin key on $NETWORK"
+    echo "  contract : $CONTRACT_ID"
+    echo "  revoked  : $old_addr"
+    echo "  grace    : ${GRACE_SECS}s (old key must already be past its grace period)"
+    echo "  policy   : revoked keys are rejected; they are not merely superseded."
+    confirm "Type the OLD admin address to confirm revocation: " "$old_addr"
+
+    if [[ "$REVOKE_ONCHAIN" == "1" ]]; then
+      invoke "$OLD_ADMIN_IDENTITY" revoke_admin_key --admin "$old_addr"
+      echo "✓ On-chain revocation submitted for $old_addr."
+    else
+      echo "! REVOKE_ONCHAIN is not 1 — skipping on-chain call (dry record only)."
+      echo "  Re-run with REVOKE_ONCHAIN=1 to enforce revocation on-chain."
+    fi
+
+    # Record the revocation so the grace period is auditable and old keys can
+    # be verified as revoked (JWT/API keys derived from it fail after grace).
+    {
+      printf '%s revoked=%s network=%s contract=%s grace_secs=%s onchain=%s\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$old_addr" "$NETWORK" "$CONTRACT_ID" \
+        "$GRACE_SECS" "$REVOKE_ONCHAIN"
+    } >> "$REVOCATION_LEDGER"
+    echo "✓ Revocation recorded in $REVOCATION_LEDGER."
+    echo "  Next: delete the old key material from the signer/secret store (SEC-006 runbook)."
     ;;
 
   *)
-    sed -n '2,12p' "$0"; exit 1 ;;
+    sed -n '2,26p' "$0"; exit 1 ;;
 esac

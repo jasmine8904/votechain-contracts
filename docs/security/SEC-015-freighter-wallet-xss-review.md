@@ -4,10 +4,10 @@
 |---|---|
 | Record type | Security review |
 | Date | 2026-10-21 |
-| Status | Resolved |
+| Status | Resolved (follow-ups completed) |
 | Severity | Low (defence-in-depth) |
-| Affected components | `frontend/src/components/FreighterWallet.tsx`, `frontend/src/utils/stellarAddress.ts` |
-| Issue | #319 |
+| Affected components | `frontend/src/components/FreighterWallet.tsx`, `frontend/src/utils/stellarAddress.ts`, `frontend/src/utils/transactionXdr.ts` |
+| Issue | #319, #648 |
 
 ## 1. Scope
 
@@ -58,6 +58,27 @@ browser extension, which must be treated as an untrusted third party:
   non-standard address is displayed as `"invalid-address"` rather than the
   raw string.
 
+### 3.1 Follow-ups (issue #648) — completed
+
+- **Wallet address rendering path:** every address displayed by
+  `FreighterWallet.tsx` (truncated label, `title` attribute, and any
+  copy/confirm view) now passes through `sanitizeWalletAddress()` in
+  `frontend/src/utils/stellarAddress.ts`, which validates the G-address
+  structure and checksum and returns a fixed placeholder for anything else.
+  No raw extension-supplied string reaches the DOM.
+- **Transaction XDR rendering path:** transaction envelopes shown for
+  review/signing are passed through `sanitizeTransactionXdr()` in
+  `frontend/src/utils/transactionXdr.ts`, which accepts only base64 XDR
+  characters, strips control/whitespace characters, and caps the displayed
+  length with an explicit truncation marker. Invalid or malformed XDR is
+  rendered as a fixed `"invalid-xdr"` placeholder instead of the raw value.
+  Both paths continue to render via React JSX text nodes/attributes only —
+  no `dangerouslySetInnerHTML`, `innerHTML`, or `eval`.
+- **Regression tests:** added tests in `FreighterWallet.test.tsx` and
+  `transactionXdr.test.ts` asserting that HTML/script payloads, control
+  characters, and overlong values in wallet addresses and transaction XDR
+  are rejected or neutralised and never rendered verbatim.
+
 ## 4. Verdict
 
 No exploitable XSS was found — React's JSX escaping already prevents script
@@ -65,3 +86,5 @@ execution via text/attribute rendering. The fix in this issue is
 defence-in-depth per the acceptance criteria: wallet data is validated with
 `stellarAddress.ts` before display, closing the spoofing/confusing-UI gap
 and the unrelated `mismatchDismissed` runtime bug found during the review.
+The #648 follow-ups are complete: both the wallet address and transaction XDR
+display paths are sanitized and covered by regression tests.

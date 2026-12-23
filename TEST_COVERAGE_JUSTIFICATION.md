@@ -7,6 +7,20 @@
   - `votechain-governance`
   - `votechain-token`
 
+## Per-Area Coverage Floors
+
+In addition to the per-crate contract threshold above, `codecov.yml` defines an enforced coverage floor for each area of the repository:
+
+| Area | Floor |
+| --- | --- |
+| Backend | >= 80% |
+| Frontend | >= 70% |
+| Indexer | >= 75% |
+
+These floors are configured as Codecov status checks in `codecov.yml`, so CI fails whenever coverage for an area drops below its floor. The floors are intentionally differentiated by area: the backend carries the highest floor because it holds the core contract-adjacent logic and security-sensitive paths, the indexer sits slightly lower to reflect its narrower, integration-heavy surface, and the frontend has the lowest floor because a meaningful share of its code is presentational and exercised indirectly through end-to-end flows.
+
+The backend floor (80%) is aligned with the existing 80% per-crate contract threshold, so the contract crates and the backend area are held to the same standard. The frontend and indexer floors are set below that bar to acknowledge their different risk profiles while still preventing coverage regressions. Any change that lowers an area below its floor must either add tests or be justified in this document.
+
 ## Added Coverage
 
 The following missing token contract paths are now covered by tests:

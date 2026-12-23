@@ -35,6 +35,16 @@ type Stats = {
   voterRetention: string[];
 };
 
+/** Time ranges supported by the analytics endpoint (issue #682). */
+type TimeRange = "7d" | "30d" | "90d" | "all";
+
+const TIME_RANGE_OPTIONS: { value: TimeRange; label: string }[] = [
+  { value: "7d", label: "Last 7 days" },
+  { value: "30d", label: "Last 30 days" },
+  { value: "90d", label: "Last 90 days" },
+  { value: "all", label: "All time" },
+];
+
 /** Shape returned by GET /api/governance/analytics (backend/src/routes/analytics.ts). */
 interface GovernanceAnalyticsResponse {
   participation_rate: Record<string, number>;
@@ -43,23 +53,43 @@ interface GovernanceAnalyticsResponse {
   voter_retention: string[];
   by_state: Record<ProposalState, number>;
   computed_at: string;
+  /** Optional time-bucketed participation series (issue #682). */
+  participation_over_time?: { date: string; rate: number }[];
+  /** Optional top voters with vote weight (issue #682). */
+  top_voters?: { address: string; total_weight: number }[];
 }
 
-// ── Real data fetcher (issue #104) ──────────────────────────────────────────
+// ── Real data fetcher (issue #104, range support #682) ──────────────────────
 
-async function fetchStats(): Promise<Stats> {
-  const res = await fetch("/api/governance/analytics");
+async function fetchStats(range: TimeRange): Promise<Stats> {
+  const res = await fetch(`/api/governance/analytics?range=${encodeURIComponent(range)}`);
   if (!res.ok) {
     throw new Error(`Failed to fetch governance analytics: ${res.status}`);
   }
   const analytics: GovernanceAnalyticsResponse = await res.json();
 
+  const participationOverTime =
+    analytics.participation_over_time && analytics.participation_over_time.length > 0
+      ? analytics.participation_over_time.map((bucket) => ({
+          date: bucket.date,
+          rate: Math.round(bucket.rate * 100),
+        }))
+      : Object.entries(analytics.participation_rate).map(([proposalId, rate]) => ({
+          date: proposalId,
+          rate: Math.round(rate * 100),
+        }));
+
+  const topVoters =
+    analytics.top_voters && analytics.top_voters.length > 0
+      ? [...analytics.top_voters]
+          .sort((a, b) => b.total_weight - a.total_weight)
+          .slice(0, 10)
+      : analytics.voter_retention.map((address) => ({ address, total_weight: 0 }));
+
   return {
     byState: analytics.by_state,
-    participationOverTime: Object.entries(analytics.participation_rate).map(
-      ([proposalId, rate]) => ({ date: proposalId, rate: Math.round(rate * 100) })
-    ),
-    topVoters: analytics.voter_retention.map((address) => ({ address, total_weight: 0 })),
+    participationOverTime,
+    topVoters,
     avgQuorumAchievement: Math.round(analytics.avg_quorum_fill_rate * 100),
     participationRateByProposal: analytics.participation_rate,
     passRate: analytics.pass_rate,
@@ -191,32 +221,72 @@ const REFRESH_MS = 60 * 1000;
 export function GovernanceDashboard() {
   const [stats, setStats] = useState<Stats | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  const [range, setRange] = useState<TimeRange>("30d");
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const rangeRef = useRef<TimeRange>(range);
+  rangeRef.current = range;
 
-  async function load() {
+  async function load(selectedRange: TimeRange = rangeRef.current) {
     setLoading(true);
+    setError(null);
     try {
-      const data = await fetchStats();
+      const data = await fetchStats(selectedRange);
       setStats(data);
       setLastUpdated(new Date());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load statistics.");
     } finally {
       setLoading(false);
     }
   }
 
+  // Reload whenever the selected time range changes (issue #682).
   useEffect(() => {
-    load();
-    timerRef.current = setInterval(load, REFRESH_MS);
+    load(range);
+  }, [range]);
+
+  // Issue #104: dashboard data must refresh every 60 seconds.
+  useEffect(() => {
+    timerRef.current = setInterval(() => load(rangeRef.current), REFRESH_MS);
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
   }, []);
 
+  const rangeSelector = (
+    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 16 }}>
+      <label htmlFor="governance-range" style={{ fontSize: 13, color: "#aaa" }}>
+        Time range
+      </label>
+      <select
+        id="governance-range"
+        value={range}
+        onChange={(e) => setRange(e.target.value as TimeRange)}
+        style={{
+          background: "#1e1e1e",
+          color: "#e0e0e0",
+          border: "1px solid #333",
+          borderRadius: 4,
+          padding: "4px 8px",
+          fontSize: 13,
+        }}
+      >
+        {TIME_RANGE_OPTIONS.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+
   if (loading && !stats) {
     return (
       <main style={{ padding: 24, fontFamily: "sans-serif", color: "#e0e0e0", background: "#121212", minHeight: "100vh" }}>
         <h1 style={{ marginBottom: 24 }}>Governance Dashboard</h1>
+        {rangeSelector}
         <div
           aria-busy="true"
           aria-label="Loading governance statistics"
@@ -233,7 +303,17 @@ export function GovernanceDashboard() {
       </main>
     );
   }
-  if (!stats) return <p>Failed to load statistics.</p>;
+  if (!stats) {
+    return (
+      <main style={{ padding: 24, fontFamily: "sans-serif", color: "#e0e0e0", background: "#121212", minHeight: "100vh" }}>
+        <h1 style={{ marginBottom: 24 }}>Governance Dashboard</h1>
+        {rangeSelector}
+        <p role="alert" style={{ color: "#ef5350" }}>
+          {error ?? "Failed to load statistics."}
+        </p>
+      </main>
+    );
+  }
 
   const totalProposals = Object.values(stats.byState).reduce((a, b) => a + b, 0);
 
@@ -241,20 +321,30 @@ export function GovernanceDashboard() {
     <main style={{ padding: 24, fontFamily: "sans-serif", color: "#e0e0e0", background: "#121212", minHeight: "100vh" }}>
       <h1 style={{ marginBottom: 4 }}>Governance Dashboard</h1>
       {lastUpdated && (
-        <p style={{ fontSize: 12, color: "#888", marginBottom: 24 }}>
+        <p style={{ fontSize: 12, color: "#888", marginBottom: 16 }}>
           Last updated: {lastUpdated.toLocaleTimeString()} · refreshes every 60s
         </p>
       )}
+      {rangeSelector}
+      {error && (
+        <p role="alert" style={{ color: "#ef5350", fontSize: 13, marginBottom: 16 }}>
+          {error}
+        </p>
+      )}
 
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 16, marginBottom: 24 }}>
+      <div
+        data-tour="dashboard-stats"
+        style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 16, marginBottom: 24 }}
+      >
         <StatTile label="30-day pass rate" value={`${Math.round(stats.passRate * 100)}%`} />
+        <StatTile label="Avg quorum achievement" value={`${stats.avgQuorumAchievement}%`} />
         <StatTile label="Retained voters (>50% of proposals)" value={String(stats.voterRetention.length)} />
       </div>
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 24 }}>
 
         {/* Proposals by state */}
-        <section aria-labelledby="pie-heading" style={cardStyle}>
+        <section aria-labelledby="pie-heading" data-tour="proposals-by-state" style={cardStyle}>
           <h2 id="pie-heading" style={h2Style}>Proposals by State</h2>
           <p style={{ fontSize: 13, color: "#aaa" }}>Total: {totalProposals}</p>
           <PieChart data={stats.byState} />
@@ -267,7 +357,7 @@ export function GovernanceDashboard() {
         </section>
 
         {/* Avg quorum achievement */}
-        <section aria-labelledby="quorum-heading" style={cardStyle}>
+        <section aria-labelledby="quorum-heading" data-tour="quorum-achievement" style={cardStyle}>
           <h2 id="quorum-heading" style={h2Style}>Avg Quorum Achievement</h2>
           <div style={{ fontSize: 48, fontWeight: 700, color: "#66bb6a" }}>
             {stats.avgQuorumAchievement}%
@@ -278,28 +368,36 @@ export function GovernanceDashboard() {
         </section>
 
         {/* Top 10 voters */}
-        <section aria-labelledby="voters-heading" style={{ ...cardStyle, gridColumn: "1 / -1" }}>
+        <section
+          aria-labelledby="voters-heading"
+          data-tour="voting-weight"
+          style={{ ...cardStyle, gridColumn: "1 / -1" }}
+        >
           <h2 id="voters-heading" style={h2Style}>Top 10 Voters by Vote Weight</h2>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
-            <thead>
-              <tr style={{ borderBottom: "1px solid #333" }}>
-                <th style={thStyle}>#</th>
-                <th style={thStyle}>Address</th>
-                <th style={{ ...thStyle, textAlign: "right" }}>Total Weight</th>
-              </tr>
-            </thead>
-            <tbody>
-              {stats.topVoters.map((v, i) => (
-                <tr key={v.address} style={{ borderBottom: "1px solid #222" }}>
-                  <td style={tdStyle}>{i + 1}</td>
-                  <td style={tdStyle}>{v.address}</td>
-                  <td style={{ ...tdStyle, textAlign: "right" }}>
-                    {v.total_weight.toLocaleString()}
-                  </td>
+          {stats.topVoters.length === 0 ? (
+            <p style={{ fontSize: 13, color: "#aaa" }}>No voter data for this time range.</p>
+          ) : (
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+              <thead>
+                <tr style={{ borderBottom: "1px solid #333" }}>
+                  <th style={thStyle}>#</th>
+                  <th style={thStyle}>Address</th>
+                  <th style={{ ...thStyle, textAlign: "right" }}>Total Weight</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {stats.topVoters.map((v, i) => (
+                  <tr key={v.address} style={{ borderBottom: "1px solid #222" }}>
+                    <td style={tdStyle}>{i + 1}</td>
+                    <td style={tdStyle}>{v.address}</td>
+                    <td style={{ ...tdStyle, textAlign: "right" }}>
+                      {v.total_weight.toLocaleString()}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </section>
 
       </div>

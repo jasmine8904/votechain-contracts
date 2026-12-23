@@ -27,10 +27,30 @@ info:
     secret header). No token is required today, but callers should be prepared for
     a future `Authorization: Bearer <token>` requirement on mutating endpoints.
 
+    When authentication is enabled, callers send:
+
+    ```
+    Authorization: Bearer <token>
+    ```
+
+    Missing or invalid credentials return `401` (`UNAUTHORIZED`); a valid token
+    without sufficient scope returns `403` (`FORBIDDEN`).
+
     ## Rate Limiting
 
     No rate limiting is enforced at the application layer in the current release.
     Deploy behind a reverse proxy (nginx, Cloudflare, etc.) to add rate limiting.
+
+    When a proxy enforces rate limits, responses include:
+
+    | Header | Description |
+    |--------|-------------|
+    | `X-RateLimit-Limit` | Requests allowed per window |
+    | `X-RateLimit-Remaining` | Requests remaining in the current window |
+    | `X-RateLimit-Reset` | Unix timestamp when the window resets |
+    | `Retry-After` | Seconds to wait before retrying (on `429` only) |
+
+    Exceeding the limit returns `429` (`RATE_LIMITED`).
 
     ## Caching
 
@@ -166,6 +186,54 @@ paths:
               example:
                 code: INVALID_PARAM
                 message: "limit must be between 1 and 50"
+        '401':
+          description: Missing or invalid credentials (when authentication is enabled).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: UNAUTHORIZED
+                message: "Missing or invalid Authorization header"
+        '403':
+          description: Authenticated caller lacks permission for this resource.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: FORBIDDEN
+                message: "Insufficient scope for this endpoint"
+        '429':
+          description: Rate limit exceeded.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                example: 30
+            X-RateLimit-Limit:
+              description: Requests allowed per window.
+              schema:
+                type: integer
+                example: 100
+            X-RateLimit-Remaining:
+              description: Requests remaining in the current window.
+              schema:
+                type: integer
+                example: 0
+            X-RateLimit-Reset:
+              description: Unix timestamp when the window resets.
+              schema:
+                type: integer
+                example: 1700000030
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: RATE_LIMITED
+                message: "Too many requests, retry after 30 seconds"
         '500':
           description: Internal server error.
           content:
@@ -237,12 +305,48 @@ paths:
               example:
                 code: INVALID_PARAM
                 message: "id must be a positive integer"
+        '401':
+          description: Missing or invalid credentials (when authentication is enabled).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: UNAUTHORIZED
+                message: "Missing or invalid Authorization header"
+        '403':
+          description: Authenticated caller lacks permission for this resource.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: FORBIDDEN
+                message: "Insufficient scope for this endpoint"
+        '429':
+          description: Rate limit exceeded.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: RATE_LIMITED
+                message: "Too many requests, retry after 30 seconds"
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+              example:
+                code: INTERNAL_ERROR
+                message: "Unexpected error"
 
   /api/proposals/invalidate:
     post:
@@ -304,12 +408,57 @@ paths:
                   value:
                     ok: true
                     invalidated: "42"
+        '400':
+          description: Invalid request body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: INVALID_PARAM
+                message: "id must be a non-empty string"
+        '401':
+          description: Missing or invalid credentials (when authentication is enabled).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: UNAUTHORIZED
+                message: "Missing or invalid Authorization header"
+        '403':
+          description: Caller is not permitted to invalidate the cache.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: FORBIDDEN
+                message: "Cache invalidation is restricted to internal services"
+        '429':
+          description: Rate limit exceeded.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: RATE_LIMITED
+                message: "Too many requests, retry after 30 seconds"
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+              example:
+                code: INTERNAL_ERROR
+                message: "Unexpected error"
 
   # ─────────────────────────────────────────────────────────────────
   # Metrics endpoint (Node.js backend, /api/metrics)
@@ -334,12 +483,48 @@ paths:
                 hits: 1024
                 misses: 32
                 hitRate: 0.97
+        '401':
+          description: Missing or invalid credentials (when authentication is enabled).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: UNAUTHORIZED
+                message: "Missing or invalid Authorization header"
+        '403':
+          description: Authenticated caller lacks permission for this resource.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: FORBIDDEN
+                message: "Insufficient scope for this endpoint"
+        '429':
+          description: Rate limit exceeded.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: RATE_LIMITED
+                message: "Too many requests, retry after 30 seconds"
         '500':
           description: Internal server error.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+              example:
+                code: INTERNAL_ERROR
+                message: "Unexpected error"
 
   # ─────────────────────────────────────────────────────────────────
   # Indexer API endpoints (/proposals, /proposals/{id}/votes, etc.)
@@ -357,21 +542,27 @@ paths:
       parameters:
         - name: offset
           in: query
+          description: Number of proposals to skip before returning results.
           schema:
             type: integer
             minimum: 0
             default: 0
+          example: 0
         - name: limit
           in: query
+          description: Maximum number of proposals to return.
           schema:
             type: integer
             minimum: 1
             maximum: 50
             default: 50
+          example: 50
         - name: state
           in: query
+          description: Filter proposals by lifecycle state.
           schema:
             $ref: '#/components/schemas/ProposalState'
+          example: active
       responses:
         '200':
           description: A page of proposals.
@@ -381,12 +572,46 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/ProposalSummary'
+              example:
+                - id: 42
+                  title: "Increase Treasury Allocation"
+                  state: active
+                  quorum: 5000000
+                  start_time: 1700000000
+                  end_time: 1700604800
         '400':
           description: Invalid query parameters.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+              example:
+                code: INVALID_PARAM
+                message: "limit must be between 1 and 50"
+        '429':
+          description: Rate limit exceeded.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: RATE_LIMITED
+                message: "Too many requests, retry after 30 seconds"
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: INTERNAL_ERROR
+                message: "Unexpected error"
 
   /proposals/search:
     get:
@@ -481,8 +706,11 @@ paths:
         - name: id
           in: path
           required: true
+          description: Numeric proposal ID.
           schema:
             type: integer
+            minimum: 1
+          example: 42
       responses:
         '200':
           description: Full proposal detail.
@@ -490,12 +718,61 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProposalDetail'
+              example:
+                id: 42
+                proposer: "GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+                title: "Increase Treasury Allocation"
+                description: "Allocate 10M tokens from the treasury to fund development."
+                quorum: 5000000
+                votes_yes: 3000000
+                votes_no: 500000
+                votes_abstain: 1500000
+                start_time: 1700000000
+                end_time: 1700604800
+                state: passed
+                execute_after: 1700691200
+        '400':
+          description: Invalid proposal ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: INVALID_PARAM
+                message: "id must be a positive integer"
         '404':
           description: Proposal not found.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+              example:
+                code: NOT_FOUND
+                message: "Proposal 42 not found"
+        '429':
+          description: Rate limit exceeded.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: RATE_LIMITED
+                message: "Too many requests, retry after 30 seconds"
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: INTERNAL_ERROR
+                message: "Unexpected error"
 
   /proposals/{id}/votes:
     get:
@@ -507,8 +784,11 @@ paths:
         - name: id
           in: path
           required: true
+          description: Numeric proposal ID.
           schema:
             type: integer
+            minimum: 1
+          example: 42
       responses:
         '200':
           description: Vote records for the proposal.
@@ -523,12 +803,48 @@ paths:
                   voter: "GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
                   vote: yes
                   weight: 3000000
+        '400':
+          description: Invalid proposal ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: INVALID_PARAM
+                message: "id must be a positive integer"
         '404':
           description: Proposal not found.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+              example:
+                code: NOT_FOUND
+                message: "Proposal 42 not found"
+        '429':
+          description: Rate limit exceeded.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: RATE_LIMITED
+                message: "Too many requests, retry after 30 seconds"
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: INTERNAL_ERROR
+                message: "Unexpected error"
 
   /voters/{address}/votes:
     get:
@@ -554,12 +870,57 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/VoteRecord'
+              example:
+                - proposal_id: 42
+                  voter: "GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+                  vote: yes
+                  weight: 3000000
+                - proposal_id: 43
+                  voter: "GXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+                  vote: no
+                  weight: 1000000
         '400':
           description: Invalid Stellar address format.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+              example:
+                code: INVALID_PARAM
+                message: "address must be a valid Stellar account address"
+        '404':
+          description: Voter not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: NOT_FOUND
+                message: "No votes found for the given address"
+        '429':
+          description: Rate limit exceeded.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: RATE_LIMITED
+                message: "Too many requests, retry after 30 seconds"
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example:
+                code: INTERNAL_ERROR
+                message: "Unexpected error"
 
 components:
   schemas:

@@ -194,3 +194,85 @@ Before upgrading a production contract:
 - [ ] Storage migration function called if schema changed
 - [ ] `get_version()` returns the expected new version after upgrade
 - [ ] Off-chain indexers / clients updated if function signatures changed
+
+---
+
+## Stellar Quickstart Version Upgrades
+
+Local development runs a Stellar node via the `stellar/quickstart` image in `docker-compose.yml`.
+The image is **pinned to a specific version tag** (never `latest`) so that an upstream quickstart
+release cannot silently change local dev behaviour. Dependabot opens scheduled PRs to bump the pin;
+the steps below describe how to review, validate, and (if needed) roll back such a bump.
+
+### 1. Bump the pinned version
+
+Update the image tag in `docker-compose.yml`:
+
+```yaml
+services:
+  stellar-node:
+    image: stellar/quickstart:<NEW_VERSION>   # was: stellar/quickstart:<OLD_VERSION>
+```
+
+Keep the tag fully qualified (e.g. `v22.0.0` or the exact release tag published by
+`stellar/quickstart`) — do not use `latest`, `main`, or a floating major tag.
+
+### 2. Pull the new image
+
+```bash
+docker compose pull stellar-node
+```
+
+Confirm the pulled digest matches the release you intend to test.
+
+### 3. Start the stack
+
+```bash
+docker compose up -d
+docker compose logs -f stellar-node
+```
+
+Wait until the node reports it is healthy and the Horizon / Soroban RPC endpoints are reachable
+before running any tests.
+
+### 4. Validate locally
+
+```bash
+# Contract unit + integration tests against the new node
+make test
+
+# Deploy the contracts to the local network
+NETWORK=local ./scripts/deploy.sh
+```
+
+Also exercise the governance flow end-to-end (create proposal, vote, execute) and confirm
+`get_version()` returns the expected tuple on the freshly deployed contracts.
+
+### 5. Commit and open the PR
+
+- Update the version in `docker-compose.yml` (and any docs that reference the old tag).
+- Note the quickstart release notes / breaking changes in the PR description.
+- Link the Dependabot PR if the bump originated from one.
+
+### Rollback
+
+If the new quickstart version breaks local dev (node fails to start, RPC incompatibility,
+contract tests fail, or the deploy script errors):
+
+1. Revert the image tag in `docker-compose.yml` to the previous pinned version:
+
+   ```yaml
+   image: stellar/quickstart:<OLD_VERSION>
+   ```
+
+2. Re-pull and restart:
+
+   ```bash
+   docker compose pull stellar-node
+   docker compose down
+   docker compose up -d
+   ```
+
+3. Re-run `make test` and `NETWORK=local ./scripts/deploy.sh` to confirm local dev is healthy again.
+4. Close the bump PR (or merge the revert) and open an issue documenting the incompatibility so the
+   next bump attempt can account for it.

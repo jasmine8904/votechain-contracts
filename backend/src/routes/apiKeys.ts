@@ -23,6 +23,13 @@
  * POST   /api/keys/:id/reinstate        Reinstate a suspended key
  * DELETE /api/keys/:id                  Revoke (permanently delete) a key
  *
+ * Secrets-deletion policy (#654):
+ *   Rotating a key does not immediately destroy the old secret.  The old key
+ *   enters a "rotated" state and is accepted only until its grace period
+ *   expires (see API_KEY_ROTATION_GRACE_PERIOD_SECONDS, default 24h).  After
+ *   the grace period the old key is rejected automatically, and operators
+ *   should explicitly revoke it via DELETE /api/keys/:id to purge the record.
+ *
  * Request / Response bodies are documented inline below.
  */
 
@@ -35,6 +42,17 @@ import {
   revokeApiKey,
   rotateApiKey,
 } from "../services/apiKeyService";
+
+/**
+ * Grace period (in seconds) during which a rotated key remains usable.
+ * Override with the API_KEY_ROTATION_GRACE_PERIOD_SECONDS environment
+ * variable.  Documented in docs/runbooks/rotate-admin.md.
+ */
+export const ROTATION_GRACE_PERIOD_SECONDS = (() => {
+  const raw = process.env.API_KEY_ROTATION_GRACE_PERIOD_SECONDS;
+  const parsed = raw === undefined ? NaN : Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 24 * 60 * 60;
+})();
 
 const router = Router();
 
@@ -122,10 +140,23 @@ router.get("/keys/:id", adminAuth, async (req: Request, res: Response) => {
 
 // ── POST /api/keys/:id/rotate  ───────────────────────────────────────────────
 /**
- * Rotate (reissue) a key.  The old key is immediately invalidated.
+ * Rotate (reissue) a key.
+ *
+ * The old key is NOT destroyed immediately: it is marked as rotated and
+ * remains usable until the grace period elapses.  After the grace period it
+ * is rejected automatically and should be revoked with DELETE /api/keys/:id.
  *
  * Response 200:
- *   { "key": "<new raw key — shown once>", "meta": { ... } }
+ *   {
+ *     "key": "<new raw key — shown once>",
+ *     "meta": { ... },
+ *     "revocation": {
+ *       "previousKeyId": "<id of the rotated key>",
+ *       "gracePeriodSeconds": <number>,
+ *       "revokeAfter": "<ISO-8601 timestamp when the old key stops working>",
+ *       "revokeEndpoint": "/api/keys/<previousKeyId>"
+ *     }
+ *   }
  */
 router.post(
   "/keys/:id/rotate",
@@ -135,7 +166,19 @@ router.post(
 
     try {
       const { rawKey, meta } = await rotateApiKey(id);
-      return res.json({ key: rawKey, meta });
+      const revokeAfter = new Date(
+        Date.now() + ROTATION_GRACE_PERIOD_SECONDS * 1000
+      ).toISOString();
+      return res.json({
+        key: rawKey,
+        meta,
+        revocation: {
+          previousKeyId: id,
+          gracePeriodSeconds: ROTATION_GRACE_PERIOD_SECONDS,
+          revokeAfter,
+          revokeEndpoint: `/api/keys/${encodeURIComponent(id)}`,
+        },
+      });
     } catch (err) {
       if (err instanceof Error && err.message === "Key not found") {
         return notFound(res);
@@ -199,8 +242,13 @@ router.post(
 /**
  * Revoke (permanently delete) a key.  This cannot be undone.
  *
+ * This is the endpoint operators call to complete the secrets-deletion
+ * policy for a rotated key once its grace period has elapsed.  Revoking a
+ * key that is still within its grace period is allowed and takes effect
+ * immediately.
+ *
  * Response 200:
- *   { "ok": true }
+ *   { "ok": true, "revoked": { "id": "<key id>", "revokedAt": "<ISO-8601>" } }
  */
 router.delete(
   "/keys/:id",
@@ -213,7 +261,10 @@ router.delete(
       if (!meta) return notFound(res);
 
       await revokeApiKey(id);
-      return res.json({ ok: true });
+      return res.json({
+        ok: true,
+        revoked: { id, revokedAt: new Date().toISOString() },
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : "Internal error";
       return res.status(503).json({

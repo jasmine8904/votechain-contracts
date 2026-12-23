@@ -5,6 +5,18 @@ coverage:
         target: 90%
         flags: [contracts]
         paths: [contracts/governance/]
+      backend:
+        target: 80%
+        flags: [backend]
+        paths: [backend/]
+      frontend:
+        target: 70%
+        flags: [frontend]
+        paths: [frontend/]
+      indexer:
+        target: 75%
+        flags: [indexer]
+        paths: [indexer/]
     patch:
       default:
         target: 85%

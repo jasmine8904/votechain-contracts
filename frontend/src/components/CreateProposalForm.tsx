@@ -23,13 +23,15 @@
  *   quorum      : integer > 0
  *   duration    : integer 60–2,592,000 seconds (1 minute – 30 days)
  *
- * The form POSTs to `POST /api/proposals`.  If the backend endpoint does not
- * exist yet the component handles the error gracefully and shows a user-facing
- * message — it never crashes.
+ * Submitting builds and signs a real `create_proposal` contract invocation
+ * through the wallet (Freighter / SDK) and reports the resulting proposal id.
+ * Wallet and transaction errors are surfaced to the user — the component never
+ * crashes.
  */
 
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { createProposal } from '../services/governanceContract';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -85,14 +87,18 @@ function validateForm(
   const quorumNum = Number(quorum);
   if (!quorum.trim() || Number.isNaN(quorumNum)) {
     errors.quorum = t('createProposal.validation.quorumRequired');
-  } else if (!Number.isInteger(quorumNum) || quorumNum <= 0) {
+  } else if (!Number.isSafeInteger(quorumNum) || quorumNum <= 0) {
     errors.quorum = t('createProposal.validation.quorumPositive');
   }
 
   const durationNum = Number(duration);
   if (!duration.trim() || Number.isNaN(durationNum)) {
     errors.duration = t('createProposal.validation.durationRequired');
-  } else if (!Number.isInteger(durationNum) || durationNum < DURATION_MIN || durationNum > DURATION_MAX) {
+  } else if (
+    !Number.isSafeInteger(durationNum) ||
+    durationNum < DURATION_MIN ||
+    durationNum > DURATION_MAX
+  ) {
     errors.duration = t('createProposal.validation.durationRange', {
       min: DURATION_MIN,
       max: DURATION_MAX,
@@ -129,6 +135,7 @@ export function CreateProposalForm({ onSuccess, onCancel }: CreateProposalFormPr
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [touched, setTouched] = useState<Record<string, boolean>>({});
   const [reviewing, setReviewing] = useState(false);
+  const [createdProposalId, setCreatedProposalId] = useState<string | null>(null);
 
   // ── Field blur handler (inline validation) ────────────────────────────────
 
@@ -157,6 +164,14 @@ export function CreateProposalForm({ onSuccess, onCancel }: CreateProposalFormPr
   async function handleConfirm() {
     setSubmitError(null);
 
+    // Re-validate before signing in case the form state changed.
+    const fieldErrors = validateForm(title, description, quorum, duration, t);
+    setErrors(fieldErrors);
+    if (Object.keys(fieldErrors).length > 0) {
+      setReviewing(false);
+      return;
+    }
+
     const payload: CreateProposalPayload = {
       title: title.trim(),
       description: description.trim(),
@@ -166,24 +181,8 @@ export function CreateProposalForm({ onSuccess, onCancel }: CreateProposalFormPr
 
     setSubmitting(true);
     try {
-      const res = await fetch('/api/proposals', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(
-          (body as { error?: string }).error ??
-            t('createProposal.submitError', { status: res.status }),
-        );
-      }
-
-      const data = await res.json();
-      const proposalId: string = String(
-        (data as { id?: string | number }).id ?? (data as { proposal_id?: string | number }).proposal_id ?? '',
-      );
+      const proposalId = await createProposal(payload);
+      setCreatedProposalId(proposalId);
       onSuccess?.(proposalId);
     } catch (err: unknown) {
       const msg =
@@ -202,6 +201,24 @@ export function CreateProposalForm({ onSuccess, onCancel }: CreateProposalFormPr
 
   const errorId = (field: string) => `create-proposal-${field}-error`;
   const inputId  = (field: string) => `create-proposal-${field}`;
+
+  if (createdProposalId) {
+    return (
+      <div
+        role="status"
+        aria-label={t('createProposal.successLabel')}
+        style={styles.form}
+      >
+        <h2 style={styles.heading}>{t('createProposal.successHeading')}</h2>
+        <p style={styles.reviewValue}>
+          {t('createProposal.successMessage', { id: createdProposalId })}
+        </p>
+        <p style={styles.hint}>
+          {t('createProposal.proposalIdLabel')}: <strong>{createdProposalId}</strong>
+        </p>
+      </div>
+    );
+  }
 
   if (reviewing) {
     return (
@@ -227,13 +244,16 @@ export function CreateProposalForm({ onSuccess, onCancel }: CreateProposalFormPr
           </div>
           <div style={styles.reviewRow}>
             <dt style={styles.reviewLabel}>{t('createProposal.quorumLabel')}</dt>
-            <dd style={styles.reviewValue}>{quorum}</dd>
+            <dd style={styles.reviewValue}>{Number(quorum)}</dd>
           </div>
           <div style={styles.reviewRow}>
             <dt style={styles.reviewLabel}>{t('createProposal.durationLabel')}</dt>
-            <dd style={styles.reviewValue}>{duration}</dd>
+            <dd style={styles.reviewValue}>
+              {Number(duration)} {t('createProposal.durationSecondsUnit')}
+            </dd>
           </div>
         </dl>
+        <p style={styles.hint}>{t('createProposal.reviewSignNotice')}</p>
         <div style={styles.actions}>
           <button
             type="button"

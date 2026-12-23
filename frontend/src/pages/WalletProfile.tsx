@@ -152,6 +152,7 @@ export default function WalletProfile() {
             disabled={connecting}
             aria-label="Connect Freighter wallet"
             className="btn-primary"
+            data-tour="wallet-connect"
           >
             {connecting ? "Connecting…" : "Connect Wallet"}
           </button>

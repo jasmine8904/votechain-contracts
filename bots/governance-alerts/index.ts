@@ -49,16 +49,42 @@ interface Proposal {
 
 // ── Channel configuration ───────────────────────────────────────────────────
 
-const DISCORD_WEBHOOK = process.env.DISCORD_WEBHOOK_URL;
-const SLACK_WEBHOOK = process.env.SLACK_WEBHOOK_URL;
-const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
+// Channel settings are read at call time so tests can point the bot at a mock
+// webhook/API without reloading the module.
+function discordWebhook(): string | undefined {
+  return process.env.DISCORD_WEBHOOK_URL;
+}
 
-const API_URL = (process.env.API_URL ?? "http://localhost:3001").replace(/\/$/, "");
-const FRONTEND_URL = (process.env.FRONTEND_URL ?? "http://localhost:3000").replace(/\/$/, "");
-const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS ?? 30000);
-const SUBSCRIPTIONS_FILE =
-  process.env.SUBSCRIPTIONS_FILE ?? path.join(__dirname, "subscriptions.json");
+function slackWebhook(): string | undefined {
+  return process.env.SLACK_WEBHOOK_URL;
+}
+
+function subscriptionsFile(): string {
+  return (
+    process.env.SUBSCRIPTIONS_FILE ??
+    path.join(__dirname, "subscriptions.json")
+  );
+}
+
+function telegramBotToken(): string | undefined {
+  return process.env.TELEGRAM_BOT_TOKEN;
+}
+
+function telegramChatId(): string | undefined {
+  return process.env.TELEGRAM_CHAT_ID;
+}
+
+function apiUrl(): string {
+  return (process.env.API_URL ?? "http://localhost:3001").replace(/\/$/, "");
+}
+
+function frontendUrl(): string {
+  return (process.env.FRONTEND_URL ?? "http://localhost:3000").replace(/\/$/, "");
+}
+
+function pollIntervalMs(): number {
+  return Number(process.env.POLL_INTERVAL_MS ?? 30000);
+}
 
 const FINAL_STATES = new Set([
   "passed",
@@ -100,9 +126,9 @@ function tagsOf(p: Proposal): string[] {
 /** Whether at least one notification channel is configured. */
 function hasChannel(): boolean {
   return (
-    Boolean(DISCORD_WEBHOOK) ||
-    Boolean(SLACK_WEBHOOK) ||
-    Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID)
+    Boolean(discordWebhook()) ||
+    Boolean(slackWebhook()) ||
+    Boolean(telegramBotToken() && telegramChatId())
   );
 }
 
@@ -129,8 +155,9 @@ function subKey(userId: string, channel: Subscription["channel"]): string {
 
 function loadSubscriptions(): void {
   try {
-    if (!fs.existsSync(SUBSCRIPTIONS_FILE)) return;
-    const raw = fs.readFileSync(SUBSCRIPTIONS_FILE, "utf8");
+    const file = subscriptionsFile();
+    if (!fs.existsSync(file)) return;
+    const raw = fs.readFileSync(file, "utf8");
     const parsed = JSON.parse(raw) as Subscription[];
     if (!Array.isArray(parsed)) return;
     for (const s of parsed) {
@@ -139,7 +166,9 @@ function loadSubscriptions(): void {
         userId: s.userId,
         channel: s.channel,
         proposals: Array.isArray(s.proposals) ? s.proposals.map(String) : [],
-        tags: Array.isArray(s.tags) ? s.tags.map((t) => String(t).toLowerCase()) : [],
+        tags: Array.isArray(s.tags)
+          ? s.tags.map((t) => String(t).toLowerCase())
+          : [],
         optedIn: Boolean(s.optedIn),
       });
     }
@@ -150,11 +179,9 @@ function loadSubscriptions(): void {
 
 function saveSubscriptions(): void {
   try {
-    fs.mkdirSync(path.dirname(SUBSCRIPTIONS_FILE), { recursive: true });
-    fs.writeFileSync(
-      SUBSCRIPTIONS_FILE,
-      JSON.stringify([...subscriptions.values()], null, 2),
-    );
+    const file = subscriptionsFile();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify([...subscriptions.values()], null, 2));
   } catch (err) {
     console.error("Failed to save subscriptions:", err);
   }
@@ -243,6 +270,14 @@ export function matchingSubscribers(p: Proposal): Subscription[] {
   return [...subscriptions.values()].filter((s) => matchesProposal(s, p));
 }
 
+/** Clears the deduplication cache and subscriptions. Exported for tests only. */
+export function resetForTesting(): void {
+  seen.clear();
+  seenVotes.clear();
+  initialised = false;
+  subscriptions.clear();
+}
+
 // ── Message formatters ─────────────────────────────────────────────────────
 
 /**
@@ -251,7 +286,7 @@ export function matchingSubscribers(p: Proposal): Subscription[] {
  */
 export function formatDiscordMessage(kind: EventKind, p: Proposal): string {
   const title = p.title ?? "(untitled)";
-  const link = `${FRONTEND_URL}/proposals/${p.id}`;
+  const link = `${frontendUrl()}/proposals/${p.id}`;
   const headline: Record<EventKind, string> = {
     ProposalCreated: "🗳️ **New proposal created**",
     ProposalVoted: "📊 **New vote on proposal**",
@@ -271,7 +306,7 @@ export function formatDiscordMessage(kind: EventKind, p: Proposal): string {
  */
 export function formatSlackMessage(kind: EventKind, p: Proposal): string {
   const title = p.title ?? "(untitled)";
-  const link = `${FRONTEND_URL}/proposals/${p.id}`;
+  const link = `${frontendUrl()}/proposals/${p.id}`;
   const headline: Record<EventKind, string> = {
     ProposalCreated: "🗳️ *New proposal created*",
     ProposalVoted: "📊 *New vote on proposal*",
@@ -304,7 +339,7 @@ function escapeTelegram(text: string): string {
  */
 export function formatTelegramMessage(kind: EventKind, p: Proposal): string {
   const title = escapeTelegram(p.title ?? "(untitled)");
-  const link = `${FRONTEND_URL}/proposals/${p.id}`;
+  const link = `${frontendUrl()}/proposals/${p.id}`;
   const state = stateOf(p);
   const headline: Record<EventKind, string> = {
     ProposalCreated: "🗳️ *New proposal created*",
@@ -324,8 +359,33 @@ export function formatTelegramMessage(kind: EventKind, p: Proposal): string {
 
 /** Posts a message to Discord via an incoming webhook. */
 async function postDiscord(content: string): Promise<void> {
-  if (!DISCORD_WEBHOOK) return;
-  const res = await fetch(DISCORD_WEBHOOK, {
+  const webhook = discordWebhook();
+  if (!webhook) return;
+  const res = await fetch(webhook, {
+>>>> REPLACE
+
+<<<<<<< SEARCH
+async function postTelegram(content: string): Promise<void> {
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return;
+  const res = await fetch(
+    `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: TELEGRAM_CHAT_ID,
+=======
+async function postTelegram(content: string): Promise<void> {
+  const token = telegramBotToken();
+  const chatId = telegramChatId();
+  if (!token || !chatId) return;
+  const res = await fetch(
+    `https://api.telegram.org/bot${token}/sendMessage`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content }),
@@ -336,8 +396,9 @@ async function postDiscord(content: string): Promise<void> {
 
 /** Posts a message to Slack via an incoming webhook. */
 async function postSlack(content: string): Promise<void> {
-  if (!SLACK_WEBHOOK) return;
-  const res = await fetch(SLACK_WEBHOOK, {
+  const webhook = slackWebhook();
+  if (!webhook) return;
+  const res = await fetch(webhook, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ text: content }),
@@ -348,14 +409,16 @@ async function postSlack(content: string): Promise<void> {
 
 /** Posts a message to a Telegram chat via the Bot API sendMessage endpoint. */
 async function postTelegram(content: string): Promise<void> {
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return;
+  const token = telegramBotToken();
+  const chatId = telegramChatId();
+  if (!token || !chatId) return;
   const res = await fetch(
-    `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+    `https://api.telegram.org/bot${token}/sendMessage`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        chat_id: TELEGRAM_CHAT_ID,
+        chat_id: chatId,
         text: content,
         parse_mode: "Markdown",
         disable_web_page_preview: true,
@@ -378,13 +441,13 @@ async function postTelegram(content: string): Promise<void> {
 async function notify(kind: EventKind, p: Proposal): Promise<void> {
   const tasks: Promise<void>[] = [];
 
-  if (DISCORD_WEBHOOK) {
+  if (discordWebhook()) {
     tasks.push(postDiscord(formatDiscordMessage(kind, p)));
   }
-  if (SLACK_WEBHOOK) {
+  if (slackWebhook()) {
     tasks.push(postSlack(formatSlackMessage(kind, p)));
   }
-  if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) {
+  if (telegramBotToken() && telegramChatId()) {
     tasks.push(postTelegram(formatTelegramMessage(kind, p)));
   }
 
@@ -403,13 +466,13 @@ async function notifySubscribers(kind: EventKind, p: Proposal): Promise<void> {
   const channels = new Set(matches.map((s) => s.channel));
   const tasks: Promise<void>[] = [];
 
-  if (channels.has("discord") && DISCORD_WEBHOOK) {
+  if (channels.has("discord") && discordWebhook()) {
     tasks.push(postDiscord(formatDiscordMessage(kind, p)));
   }
-  if (channels.has("slack") && SLACK_WEBHOOK) {
+  if (channels.has("slack") && slackWebhook()) {
     tasks.push(postSlack(formatSlackMessage(kind, p)));
   }
-  if (channels.has("telegram") && TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) {
+  if (channels.has("telegram") && telegramBotToken() && telegramChatId()) {
     tasks.push(postTelegram(formatTelegramMessage(kind, p)));
   }
 
@@ -419,7 +482,7 @@ async function notifySubscribers(kind: EventKind, p: Proposal): Promise<void> {
 // ── Proposal polling ───────────────────────────────────────────────────────
 
 async function fetchProposals(): Promise<Proposal[]> {
-  const res = await fetch(`${API_URL}/proposals`);
+  const res = await fetch(`${apiUrl()}/proposals`);
   if (!res.ok) throw new Error(`API returned ${res.status}`);
   const body = (await res.json()) as
     | Proposal[]
@@ -466,14 +529,6 @@ export async function tick(): Promise<void> {
   initialised = true;
 }
 
-/** Clears in-memory poll state and subscriptions (for tests). */
-export function resetForTesting(): void {
-  seen.clear();
-  seenVotes.clear();
-  initialised = false;
-  subscriptions.clear();
-}
-
 // ── Entry point ────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
@@ -487,12 +542,12 @@ async function main(): Promise<void> {
   }
 
   const channels: string[] = [];
-  if (DISCORD_WEBHOOK) channels.push("Discord");
-  if (SLACK_WEBHOOK) channels.push("Slack");
-  if (TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_ID) channels.push("Telegram");
+  if (discordWebhook()) channels.push("Discord");
+  if (slackWebhook()) channels.push("Slack");
+  if (telegramBotToken() && telegramChatId()) channels.push("Telegram");
 
   console.log(
-    `Governance alerts bot polling ${API_URL}/proposals every ${POLL_INTERVAL_MS}ms → ${channels.join(", ")}`,
+    `Governance alerts bot polling ${apiUrl()}/proposals every ${pollIntervalMs()}ms → ${channels.join(", ")}`,
   );
 
   for (;;) {
@@ -501,7 +556,7 @@ async function main(): Promise<void> {
     } catch (err) {
       console.error("Poll failed:", err);
     }
-    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+    await new Promise((r) => setTimeout(r, pollIntervalMs()));
   }
 }
 

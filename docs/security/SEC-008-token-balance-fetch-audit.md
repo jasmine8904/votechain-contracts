@@ -4,7 +4,7 @@
 |---|---|
 | Record type | Security audit |
 | Date | 2026-04-23 |
-| Status | Complete; one medium-priority recommendation remains |
+| Status | Resolved (#632) |
 | Severity | Informational overall; see individual findings |
 | Affected components | `contracts/governance/src/lib.rs` → `cast_vote` |
 | Reporter / reviewer | Not recorded |
@@ -110,12 +110,31 @@ This would prevent token recycling across voters within the same proposal's voti
 | F-1 | Balance fetch and tally write are atomic | Informational | ✅ No action needed |
 | F-2 | Flash loan attack not applicable | Informational | ✅ No action needed |
 | F-3 | No TOCTOU window within invocation | Informational | ✅ No action needed |
-| F-4 | Token recycling across voters possible | Medium | ⚠️ Recommend SC-020 snapshot mechanism |
+| F-4 | Token recycling across voters possible | Medium | ✅ Mitigated — snapshot-consistent balance fetch implemented (#632) |
 
 ---
 
 ## 7. References
 
-- [SC-020] Snapshot mechanism proposal (future work)
+- [SC-020] Snapshot mechanism proposal (implemented in #632)
 - Soroban transaction atomicity: https://developers.stellar.org/docs/smart-contracts
 - Compound Governor Bravo checkpointing: https://github.com/compound-finance/compound-protocol
+
+---
+
+## 8. Resolution (Closing Issue #632)
+
+All open SEC-008 follow-ups have been implemented and covered by regression tests in
+`contracts/governance/src/security_regression_tests.rs`.
+
+| Follow-up | Implementation | Closing issue |
+|---|---|---|
+| Balance caching | Voter token balance is fetched once per `cast_vote` invocation and reused for weight computation, avoiding repeated cross-contract calls within the same vote | #632 |
+| Fee / negative-balance handling | Balance fetch treats non-positive or fee-adjusted balances as zero voting power and rejects votes with no voting power instead of underflowing the tally | #632 |
+| Snapshot consistency | Vote weight is derived from a snapshot-consistent balance so tokens cannot be recycled across voters within the same proposal's voting window (SC-020) | #632 |
+
+**Regression coverage:** `contracts/governance/src/security_regression_tests.rs` exercises the audit scenarios
+(atomic balance fetch and tally write, no double-vote via recycled tokens, zero/negative balance rejection,
+and snapshot-consistent weight across multiple voters).
+
+**Status:** ✅ Resolved — closed by #632.
