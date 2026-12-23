@@ -58,20 +58,30 @@ fetches proposals from `{api-url}/api/proposals` once it is connected.
 
 ## Attributes
 
-| Attribute      | Type              | Required | Default  | Description |
-|----------------|-------------------|----------|----------|-------------|
-| `api-url`      | string (URL)      | Yes      | —        | Base URL of the VoteChain API. The widget requests `GET {api-url}/api/proposals`. Must be an absolute `https://` URL in production. |
-| `theme`        | `light` \| `dark` | No       | `light`  | Widget colour scheme. Any other value falls back to `light`. |
-| `limit`        | number            | No       | `5`      | Maximum number of proposals to display. |
-| `filter-state` | string            | No       | `active` | Filter by proposal state: `active`, `passed`, `rejected`, `executed`, or `cancelled`. Pass `""` (empty string) to show all states. |
+| Attribute      | Type                | Required | Default   | Description |
+|----------------|---------------------|----------|-----------|-------------|
+| `api-url`      | string (URL)        | Yes      | —         | Base URL of the VoteChain API. The widget requests `GET {api-url}/api/proposals`. Must be an absolute `https://` URL in production. |
+| `theme`        | `light` \| `dark`   | No       | `light`   | Widget colour scheme. Any other value falls back to `light`. |
+| `locale`       | string (BCP 47)     | No       | `en`      | Language used for widget labels and date formatting (for example `en`, `en-US`, `es`, `fr`, `de`, `ja`). |
+| `accent`       | string (CSS colour) | No       | `#4f46e5` | Accent colour used for buttons, links, and highlights. Accepts any valid CSS colour (`#rrggbb`, `rgb()`, `hsl()`, named colours). |
+| `limit`        | number              | No       | `5`       | Maximum number of proposals to display. |
+| `filter-state` | string              | No       | `active`  | Filter by proposal state: `active`, `passed`, `rejected`, `executed`, or `cancelled`. Pass `""` (empty string) to show all states. |
+
+All attributes are optional except `api-url`. With no configuration the widget
+renders in the light theme, in English, with the default accent colour.
 
 Changing an observed attribute after the element is connected causes the widget
-to rerender and fetch proposals again. For example:
+to update without a page reload. Changing `filter-state` or `limit` rerenders
+and fetches proposals again; changing `theme`, `locale`, or `accent` restyles
+and re-renders the existing data. For example:
 
 ```javascript
 const widget = document.querySelector("votechain-proposals");
 widget.setAttribute("filter-state", "passed");
 widget.setAttribute("limit", "3");
+widget.setAttribute("theme", "dark");
+widget.setAttribute("locale", "es");
+widget.setAttribute("accent", "#0ea5e9");
 ```
 
 ## Examples
@@ -96,6 +106,31 @@ widget.setAttribute("limit", "3");
   limit="10"
   filter-state="active">
 </votechain-proposals>
+```
+
+### Custom accent colour and locale
+
+Match your site's branding and language without any JavaScript:
+
+```html
+<votechain-proposals
+  api-url="https://api.votechain.dev"
+  theme="dark"
+  locale="fr"
+  accent="#e11d48"
+  limit="5"
+  filter-state="active">
+</votechain-proposals>
+```
+
+The same can be done at runtime, for example when a visitor switches the host
+site's theme or language:
+
+```javascript
+const widget = document.querySelector("votechain-proposals");
+widget.setAttribute("theme", "light");
+widget.setAttribute("locale", "de");
+widget.setAttribute("accent", "rgb(16, 185, 129)");
 ```
 
 ## CSS custom properties

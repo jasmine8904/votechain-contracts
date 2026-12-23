@@ -32,6 +32,22 @@ const MAX_RETRIES = 3;
 const BASE_BACKOFF_MS = 1000;
 
 /**
+ * Dead-letter queue: holds registrations whose webhooks could not be delivered
+ * after MAX_RETRIES attempts. Keyed by webhook URL for fast lookup.
+ */
+const deadLetterQueue = new Map<string, WebhookRegistration>();
+
+/** Returns the current dead-letter queue (read-only view for callers). */
+export function getDeadLetterQueue(): ReadonlyMap<string, WebhookRegistration> {
+  return deadLetterQueue;
+}
+
+/** Clears the dead-letter queue. Intended for use in tests only. */
+export function _clearDeadLetterForTesting(): void {
+  deadLetterQueue.clear();
+}
+
+/**
  * Validates that the provided URL is a valid HTTPS URL
  */
 export function validateWebhookUrl(url: string): boolean {
@@ -85,14 +101,21 @@ export async function sendWebhookWithRetry(
 }
 
 /**
- * Sends webhooks to all registered listeners for a proposal state change
+ * Sends webhooks to all registered listeners for a proposal state change.
+ * Registrations that exhaust all retries are added to the dead-letter queue.
  */
 export async function notifyProposalStateChange(
   registrations: WebhookRegistration[],
   payload: WebhookPayload
 ): Promise<{ successful: number; failed: number }> {
   const results = await Promise.all(
-    registrations.map((reg) => sendWebhookWithRetry(reg.webhook_url, payload))
+    registrations.map(async (reg) => {
+      const delivered = await sendWebhookWithRetry(reg.webhook_url, payload);
+      if (!delivered) {
+        deadLetterQueue.set(reg.webhook_url, reg);
+      }
+      return delivered;
+    })
   );
 
   return {

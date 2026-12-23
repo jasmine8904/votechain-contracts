@@ -31,6 +31,10 @@ use soroban_sdk::{symbol_short, Address, Env, String};
 /// | transfer_admin | `"admxfer"`   | —             | `(old_admin, new_admin): (Address, Address)` |
 /// | extend_voting | `"vextend"`    | `id: u64`     | `(old_end_time, new_end_time): (u64, u64)`   |
 /// | cast_vote (comment) | `"vcomment"` | `id: u64` | `(voter, comment_hash): (Address, String)`   |
+/// | announce_pause | `"pausannc"`  | —             | `(admin: Address, enact_after: u64)`          |
+/// | pause         | `"paused"`     | —             | `admin: Address`                              |
+/// | unpause       | `"unpaused"`   | —             | `admin: Address`                              |
+///
 /// Emits an `init` event when the contract is initialised.
 ///
 /// Topics: `("init",)`  
@@ -120,7 +124,25 @@ pub fn admin_transfer_proposed(env: &Env, admin: &Address, nominee: &Address, ex
     );
 }
 
+/// Emits a `pausannc` event when an admin announces an emergency pause.
+///
+/// Topics: `("pausannc",)`
+/// Data: `(admin: Address, enact_after: u64)`
+///
+/// Indexers should subscribe to this topic to raise an alert: the pause can be
+/// enacted once the ledger timestamp reaches `enact_after`, giving governance
+/// time to react to a compromised admin key before the contract is halted.
+pub fn pause_announced(env: &Env, admin: &Address, enact_after: u64) {
+    env.events().publish(
+        (symbol_short!("pausannc"),),
+        (admin.clone(), enact_after),
+    );
+}
+
 /// Emits a `paused` event when the contract is paused.
+///
+/// This is the pause alert event: indexers should treat it as the signal that
+/// the contract has actually been halted (after any announced timelock).
 ///
 /// Topics: `("paused",)`
 /// Data: `admin: Address`

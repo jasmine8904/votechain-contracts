@@ -20,18 +20,33 @@ import { aggregateIntoBuckets, BucketGranularity } from "../services/analyticsAg
 
 const router = Router();
 
+const ALLOWED_RANGES = ["7d", "30d", "90d", "all"] as const;
+type AnalyticsRange = (typeof ALLOWED_RANGES)[number];
+
 /**
- * GET /governance/analytics
+ * GET /governance/analytics?range=7d|30d|90d|all
  *
  * Returns the governance health metrics backing GovernanceDashboard.tsx
- * (issue #104): participation rate per proposal, 30-day pass rate, average
- * quorum fill rate, and voter retention. Cached in Redis for 60 seconds so
- * the dashboard's 60-second polling interval does not recompute on every
- * request.
+ * (issue #104): participation rate per proposal, pass rate, average
+ * quorum fill rate, and voter retention. The optional `range` query
+ * parameter selects the window used for participation-over-time and
+ * pass-rate calculations; it defaults to 30 days when omitted. Cached in
+ * Redis for 60 seconds so the dashboard's 60-second polling interval does
+ * not recompute on every request.
  */
-router.get("/governance/analytics", async (_req: Request, res: Response) => {
+router.get("/governance/analytics", async (req: Request, res: Response) => {
+  const rawRange = req.query.range;
+  let range: AnalyticsRange = "30d";
+  if (rawRange !== undefined) {
+    if (typeof rawRange !== "string" || !ALLOWED_RANGES.includes(rawRange as AnalyticsRange)) {
+      return res.status(400).json({
+        error: `range must be one of: ${ALLOWED_RANGES.join(", ")}`,
+      });
+    }
+    range = rawRange as AnalyticsRange;
+  }
   try {
-    const analytics = await getGovernanceAnalytics(getRedis());
+    const analytics = await getGovernanceAnalytics(getRedis(), range);
     return res.json(analytics);
   } catch (error) {
     console.error("[Analytics] Error computing governance analytics:", error);

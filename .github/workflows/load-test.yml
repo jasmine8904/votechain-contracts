@@ -1,0 +1,106 @@
+name: Load Test
+
+on:
+  schedule:
+    # Nightly at 02:00 UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      regression_threshold_pct:
+        description: 'Allowed throughput regression percentage before failing'
+        required: false
+        default: '10'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: load-test-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  load-test:
+    name: k6 load test against staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      BASE_URL: ${{ secrets.STAGING_API_URL || vars.STAGING_API_URL }}
+      LOAD_TEST_REGRESSION_THRESHOLD_PCT: ${{ github.event.inputs.regression_threshold_pct || '10' }}
+      P99_TARGET_MS: '500'
+      ERROR_RATE_TARGET_PCT: '1'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate staging URL
+        run: |
+          if [ -z "${BASE_URL}" ]; then
+            echo "::error::STAGING_API_URL secret/variable is not set. Cannot run load test."
+            exit 1
+          fi
+          echo "Running load test against: ${BASE_URL}"
+
+      - name: Set up k6
+        uses: grafana/setup-k6-action@v1
+
+      - name: Run k6 load test
+        id: k6
+        run: |
+          mkdir -p load-test-results
+          k6 run \
+            --summary-export=load-test-results/results.json \
+            --out json=load-test-results/raw.json \
+            tests/load/events.js
+        env:
+          BASE_URL: ${{ env.BASE_URL }}
+
+      - name: Compare results against baseline
+        id: compare
+        if: always()
+        run: |
+          node .github/scripts/compare-load-test.js \
+            --results load-test-results/results.json \
+            --baseline docs/load-test-baseline.md \
+            --report load-test-results/comparison-report.md \
+            --threshold-pct "${LOAD_TEST_REGRESSION_THRESHOLD_PCT}" \
+            --p99-target-ms "${P99_TARGET_MS}" \
+            --error-rate-target-pct "${ERROR_RATE_TARGET_PCT}"
+
+      - name: Append results to baseline document
+        if: always() && steps.compare.outcome != 'skipped'
+        run: |
+          node .github/scripts/append-load-test-results.js \
+            --results load-test-results/results.json \
+            --baseline docs/load-test-baseline.md \
+            --report load-test-results/comparison-report.md
+
+      - name: Upload load test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-test-results-${{ github.run_id }}
+          path: |
+            load-test-results/
+            docs/load-test-baseline.md
+          retention-days: 90
+
+      - name: Commit updated baseline
+        if: always() && steps.compare.outcome != 'skipped'
+        run: |
+          if git diff --quiet -- docs/load-test-baseline.md; then
+            echo "No baseline changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/load-test-baseline.md
+          git commit -m "chore(load-test): record results for run ${{ github.run_id }}"
+          git push
+
+      - name: Fail on regression
+        if: steps.compare.outcome == 'failure'
+        run: |
+          echo "::error::Load test regression detected. See comparison report artifact."
+          exit 1

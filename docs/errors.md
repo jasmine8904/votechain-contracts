@@ -58,6 +58,8 @@ Source: [`contracts/governance/src/types.rs`](../contracts/governance/src/types.
 | 41 | `CannotRemoveLastToken` | Removing this token would leave the DAO with zero voting tokens. | Multi-token deregistration path | Register a replacement voting token before removing the last one. |
 | 42 | `InvalidWeightMultiplier` | The weight multiplier supplied for a voting token is zero. | Multi-token registration/weight-update path | Supply a weight multiplier greater than zero (100 = 1x). |
 | 43 | `BatchTooLarge` | `get_votes` was called with more than `MAX_BATCH_VOTERS` (50) addresses. | `get_votes` | Split the voter list into batches of 50 or fewer addresses. |
+| 44 | `TooManyActiveProposals` | `create_proposal` was called while the global cap on simultaneously active proposals is already reached. | `create_proposal` | Wait for an existing active proposal to be finalised, executed, or cancelled before creating a new one. |
+| 45 | `TransferWindowTooShort` | `propose_admin_transfer` was called with a `window_secs` value below the minimum allowed acceptance window. | `propose_admin_transfer` | Retry with a `window_secs` value at or above the minimum acceptance window. |
 | 46 | `ExtensionWindowNotReached` | `extend_voting` was called before the proposal entered its final 24 hours. | `extend_voting` | Retry during the final 24 hours before `end_time`. |
 | 47 | `AlreadyExtended` | The proposal's voting period has already been extended once. | `extend_voting` | A proposal can only receive one voting-period extension. |
 | 48 | `CommentHashTooLong` | The optional vote comment hash exceeds the maximum length of 64 bytes. | `cast_vote` | Shorten the comment hash to 64 bytes or fewer. |
@@ -66,24 +68,7 @@ Source: [`contracts/governance/src/types.rs`](../contracts/governance/src/types.
 | 51 | `TemplateAlreadyExists` | A template with this ID is already registered. | `register_template` | Use a unique template ID, or remove the existing template first. |
 | 52 | `InvalidTemplateId` | The template ID is empty or exceeds the maximum allowed length. | `register_template`, `create_proposal_from_template` | Provide a non-empty template ID within the length limit. |
 | 53 | `QuorumBelowFloor` | The requested quorum is below the configured minimum quorum floor (`MIN_QUORUM_BPS`). | `update_quorum` | Set a quorum at or above `ceil(supply_snapshot × min_quorum_bps / 10_000)`. Inspect the floor via `get_config().min_quorum_bps`. |
-
-### Known documentation/code gap
-
-Two error names appear in `///` doc comments and `return Err(...)` call sites in
-`contracts/governance/src/lib.rs` but are **not** defined in the
-`ContractError` enum in `contracts/governance/src/types.rs`:
-
-- `TooManyActiveProposals` — referenced at `lib.rs:181` (doc) and `lib.rs:318` (return site); guards the global active-proposal cap (see `storage.rs` "Active proposal cap and counter (#34)").
-- `TransferWindowTooShort` — referenced at `lib.rs:897` (doc) and `lib.rs:918` (return site); guards `propose_admin_transfer`'s `window_secs` parameter.
-
-This reference intentionally does **not** invent numeric codes for these two
-names, since they are not present in the source-of-truth enum — doing so
-would document a code that the compiled contract cannot actually return.
-Whoever lands the fix for this (adding the missing variants to
-`ContractError`, or renaming the call sites to reuse an existing variant)
-should update this table in the same change. Flagging here rather than
-silently omitting them so integrators aren't caught off guard if/when this is
-resolved.
+=======
 
 ---
 
@@ -112,7 +97,8 @@ Source: [`contracts/token/src/types.rs`](../contracts/token/src/types.rs)
 - Error codes are scoped per contract — code `1` in the governance contract and code `1` in the token contract are independent.
 - Errors are returned as `Result::Err(ContractError)` and surface as a `u32` in Soroban host diagnostics.
 - Use `get_proposal(proposal_id)` and `has_voted(proposal_id, voter)` as pre-flight checks to avoid the most common errors.
-- See [Known documentation/code gap](#known-documentationcode-gap) above for two error names used in the governance contract that are not yet formal enum variants.
+- Codes `44` (`TooManyActiveProposals`) and `45` (`TransferWindowTooShort`) are declared in the governance `ContractError` enum and raised by `create_proposal` and `propose_admin_transfer` respectively.
+=======
 
 ---
 
@@ -165,7 +151,10 @@ When the indexer or API layer surfaces a smart contract error, the following map
 | `AlreadyVoted` | 409 | `CONFLICT` |
 | `ProposalNotActive` / `ProposalNotPassed` / `VotingStillOpen` / `VotingNotStarted` / `VotingPeriodEnded` / `TimelockNotExpired` | 409 | `CONFLICT` |
 | `ProposalCooldown` | 429 | `RATE_LIMITED` |
+| `TooManyActiveProposals` | 429 | `RATE_LIMITED` |
+| `TransferWindowTooShort` | 400 | `BAD_REQUEST` |
 | All other errors | 500 | `INTERNAL_ERROR` |
+=======
 
 ### Notes
 
@@ -183,4 +172,7 @@ verifies that every `ContractError` variant name declared in
 `contracts/governance/src/types.rs` and `contracts/token/src/types.rs` also
 appears as a `` `VariantName` `` entry somewhere in this file, and fails the
 build if a variant is added to either enum without a matching row being added
-here.
+here. The script also checks that each governance and token row carries a
+non-empty resolution (recovery) column, so a variant cannot be documented
+without a recovery action.
+=======

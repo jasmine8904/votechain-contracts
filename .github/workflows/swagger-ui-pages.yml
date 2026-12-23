@@ -9,6 +9,8 @@ on:
       - main
     paths:
       - "api/openapi.yml"
+      - "docs/api-reference.md"
+      - "scripts/generate-api-reference.mjs"
       - ".github/workflows/swagger-ui-pages.yml"
   workflow_dispatch:
 
@@ -32,6 +34,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # Regenerate docs/api-reference.md from api/openapi.yml and fail the job
+      # if the checked-in reference is stale, so the docs never drift from the
+      # canonical spec.
+      - name: Verify generated API reference is in sync
+        run: |
+          node scripts/generate-api-reference.mjs
+          if ! git diff --quiet -- docs/api-reference.md; then
+            echo "::error::docs/api-reference.md is out of date. Run 'node scripts/generate-api-reference.mjs' and commit the result."
+            git --no-pager diff -- docs/api-reference.md
+            exit 1
+          fi
+
       # Download the latest stable Swagger UI release and extract the dist/
       # folder, then replace the bundled petstore spec with our own openapi.yml.
       - name: Download Swagger UI
@@ -53,6 +72,8 @@ jobs:
           cp dist/favicon-32x32.png       _site/api/ 2>/dev/null || true
           # Copy the OpenAPI spec so it is served from the same origin
           cp api/openapi.yml              _site/api/openapi.yml
+          # Also publish the generated Markdown reference alongside the UI
+          cp docs/api-reference.md        _site/api/api-reference.md
 
       - name: Generate index.html
         run: |

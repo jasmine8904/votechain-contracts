@@ -27,15 +27,33 @@
 //!   `ProposalCount`, `MinProposalBalance`, `ProposalCooldown`, `MinDuration`, `MaxDuration`, `Version`).
 //!   Shares the contract instance TTL; cheap to access.
 //! - **Persistent** – proposal data and per-voter records (`Proposal`,
-//!   `HasVoted`, `VoteRecord`, `VoterSnapshot`, `LastProposal`).
+//!   `HasVoted`, `VoteRecord`, `VoterSnapshot`, `LastProposal`,
+//!   `VoteLock`, `ProposalBalanceCheckpoint`).
 //!   Survives ledger expiry; must be bumped explicitly for long-lived entries.
 //!
 //! ## Key-space isolation between related variants
 //!
 //! Several variants share the same payload shape `(u64, Address)` but are
-//! distinct enum variants (`HasVoted`, `VoteRecord`, `VoterSnapshot`).
-//! Because the discriminant is part of the serialised key, these can never
-//! collide even when called with identical arguments.
+//! distinct enum variants (`HasVoted`, `VoteRecord`, `VoterSnapshot`,
+//! `VoteLock`).  Because the discriminant is part of the serialised key, these
+//! can never collide even when called with identical arguments.
+//!
+//! ## SEC-011 flash-loan mitigation keys
+//!
+//! Live-balance voting is vulnerable to flash loans: an attacker can borrow a
+//! large balance, vote, and repay within a single transaction.  The mitigation
+//! implemented here is a **lock window**: a voter's balance must be held for at
+//! least `VoteLockWindow` seconds before it counts toward a vote.
+//!
+//! - `DataKey::VoteLock(voter)` – persistent; timestamp at which the voter's
+//!   current balance became "locked" (i.e. the last time their balance
+//!   increased or was first observed).  A vote is only valid if
+//!   `now - lock_ts >= lock_window`.
+//! - `DataKey::VoteLockWindow` – instance; configured lock window in seconds
+//!   (defaults to `DEFAULT_VOTE_LOCK_WINDOW`).
+//! - `DataKey::ProposalBalanceCheckpoint(proposal_id)` – persistent; ledger
+//!   timestamp at which the proposal's balance checkpoint was taken, used to
+//!   reject votes cast from balances acquired after the checkpoint.
 
 use crate::types::{ContractError, ContractState, DataKey, PendingMultisigAction, Proposal, ProposalTemplate, VoteRecord};
 use soroban_sdk::{Address, Env, Vec};
@@ -101,8 +119,11 @@ pub const TTL_MAX_LEDGERS: u32 = 3_110_400;
 //   DataKey::VoterSnapshot(proposal_id, voter) – balance snapshot at vote time
 //   DataKey::LastProposal(proposer)        – timestamp of proposer's last proposal
 //
-// TEMPORARY storage  – not used in this contract. Allowances in the token
-//                      contract use temporary storage; see token/src/storage.rs.
+// TEMPORARY storage  – short-lived, ledger-TTL-bound entries. Used for
+//                      in-flight multisig admin actions (ADR-007) so that
+//                      pending actions expire automatically if never approved.
+//
+//   DataKey::PendingAction(id)             – pending multisig admin action
 // =============================================================================
 
 /// Persists a proposal to contract storage, keyed by its ID.
@@ -307,6 +328,103 @@ pub fn get_voter_snapshot(env: &Env, proposal_id: u64, voter: &Address) -> Optio
     env.storage()
         .persistent()
         .get(&DataKey::VoterSnapshot(proposal_id, voter.clone()))
+}
+
+/// Returns `true` if a vote-weight snapshot has already been recorded for
+/// `voter` on `proposal_id`.
+///
+/// SEC-011: used to guarantee the snapshot is written exactly once per voter
+/// per proposal, so a later balance change cannot overwrite the weight that
+/// was used to cast the vote.
+pub fn has_voter_snapshot(env: &Env, proposal_id: u64, voter: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .has(&DataKey::VoterSnapshot(proposal_id, voter.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// SEC-011 flash-loan mitigation: vote lock window and balance checkpoints
+// ---------------------------------------------------------------------------
+
+/// Default vote lock window in seconds (1 hour).
+///
+/// A voter's balance must be held for at least this long before it can be used
+/// to vote, which blocks same-transaction flash-loan voting.
+pub const DEFAULT_VOTE_LOCK_WINDOW: u64 = 3_600;
+
+/// Stores the timestamp at which `voter`'s balance became locked.
+///
+/// SEC-011: the lock timestamp is recorded when the voter's balance is first
+/// observed (or when it increases).  A vote is only accepted once the balance
+/// has been held for at least the configured lock window.
+pub fn set_vote_lock(env: &Env, voter: &Address, ts: u64) {
+    let key = DataKey::VoteLock(voter.clone());
+    env.storage().persistent().set(&key, &ts);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+}
+
+/// Returns the timestamp at which `voter`'s balance became locked, if any.
+pub fn get_vote_lock(env: &Env, voter: &Address) -> Option<u64> {
+    let key = DataKey::VoteLock(voter.clone());
+    let ts = env.storage().persistent().get(&key);
+    if ts.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+    }
+    ts
+}
+
+/// Removes the vote lock record for `voter`.
+pub fn clear_vote_lock(env: &Env, voter: &Address) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::VoteLock(voter.clone()));
+}
+
+/// Stores the configured vote lock window in seconds.
+pub fn set_vote_lock_window(env: &Env, seconds: u64) {
+    env.storage()
+        .instance()
+        .set(&DataKey::VoteLockWindow, &seconds);
+}
+
+/// Returns the configured vote lock window in seconds.
+///
+/// Defaults to [`DEFAULT_VOTE_LOCK_WINDOW`] if never set.
+pub fn get_vote_lock_window(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get(&DataKey::VoteLockWindow)
+        .unwrap_or(DEFAULT_VOTE_LOCK_WINDOW)
+}
+
+/// Records the ledger timestamp at which the balance checkpoint for
+/// `proposal_id` was taken.
+///
+/// SEC-011: balances acquired after this checkpoint cannot be used to vote on
+/// the proposal, which prevents flash-loan voting against an already-open
+/// proposal.
+pub fn set_proposal_balance_checkpoint(env: &Env, proposal_id: u64, ts: u64) {
+    let key = DataKey::ProposalBalanceCheckpoint(proposal_id);
+    env.storage().persistent().set(&key, &ts);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+}
+
+/// Returns the balance checkpoint timestamp for `proposal_id`, if any.
+pub fn get_proposal_balance_checkpoint(env: &Env, proposal_id: u64) -> Option<u64> {
+    let key = DataKey::ProposalBalanceCheckpoint(proposal_id);
+    let ts = env.storage().persistent().get(&key);
+    if ts.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+    }
+    ts
 }
 /// Stores the contract version as a `(major, minor, patch)` tuple.
 pub fn set_version(env: &Env, version: (u32, u32, u32)) {
@@ -576,4 +694,138 @@ pub fn get_min_quorum_bps(env: &Env) -> u32 {
         .instance()
         .get(&DataKey::MinQuorumBps)
         .unwrap_or(10)
+}
+
+// ---------------------------------------------------------------------------
+// Multisig admin storage (ADR-007, issue #642)
+// ---------------------------------------------------------------------------
+//
+// Admin actions are gated behind an M-of-N multisig.  The signer set and the
+// threshold are singleton configuration values and therefore live in instance
+// storage.  In-flight actions (partially signed) are stored in temporary
+// storage so they expire automatically with the ledger TTL if never approved,
+// preventing stale actions from lingering indefinitely.
+
+/// Stores the multisig admin signer set in instance storage.
+pub fn set_multisig_admins(env: &Env, admins: &Vec<Address>) {
+    env.storage()
+        .instance()
+        .set(&DataKey::MultisigAdmins, admins);
+}
+
+/// Returns the configured multisig admin signer set.
+///
+/// Returns an empty vector if no signer set has been configured.
+pub fn get_multisig_admins(env: &Env) -> Vec<Address> {
+    env.storage()
+        .instance()
+        .get(&DataKey::MultisigAdmins)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+/// Stores the multisig approval threshold (M in M-of-N) in instance storage.
+pub fn set_multisig_threshold(env: &Env, threshold: u32) {
+    env.storage()
+        .instance()
+        .set(&DataKey::MultisigThreshold, &threshold);
+}
+
+/// Returns the configured multisig approval threshold.
+///
+/// Defaults to `0` if never set (meaning no threshold has been configured).
+pub fn get_multisig_threshold(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MultisigThreshold)
+        .unwrap_or(0)
+}
+
+/// Enables or disables multisig enforcement for admin actions.
+pub fn set_multisig_enabled(env: &Env, enabled: bool) {
+    env.storage()
+        .instance()
+        .set(&DataKey::MultisigEnabled, &enabled);
+}
+
+/// Returns `true` if multisig enforcement is enabled for admin actions.
+///
+/// Defaults to `false` so that contracts initialised before ADR-007 keep
+/// their existing single-admin behaviour until explicitly migrated.
+pub fn is_multisig_enabled(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::MultisigEnabled)
+        .unwrap_or(false)
+}
+
+/// Returns `true` if `addr` is a member of the configured multisig signer set.
+pub fn is_multisig_admin(env: &Env, addr: &Address) -> bool {
+    let admins = get_multisig_admins(env);
+    admins.iter().any(|a| a == *addr)
+}
+
+/// Returns the number of configured multisig signers.
+pub fn multisig_admin_count(env: &Env) -> u32 {
+    get_multisig_admins(env).len()
+}
+
+/// Stores a pending multisig action in temporary storage, keyed by its ID.
+///
+/// Temporary storage is used so that unapproved actions expire with the
+/// ledger TTL and cannot be replayed long after they were proposed.
+pub fn set_pending_action(env: &Env, action_id: u64, action: &PendingMultisigAction) {
+    let key = DataKey::PendingAction(action_id);
+    env.storage().temporary().set(&key, action);
+    env.storage()
+        .temporary()
+        .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+}
+
+/// Loads a pending multisig action by ID, or `None` if it does not exist
+/// (never created, already executed, or expired).
+pub fn get_pending_action(env: &Env, action_id: u64) -> Option<PendingMultisigAction> {
+    let key = DataKey::PendingAction(action_id);
+    let action: Option<PendingMultisigAction> = env.storage().temporary().get(&key);
+    if action.is_some() {
+        env.storage()
+            .temporary()
+            .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+    }
+    action
+}
+
+/// Removes a pending multisig action from temporary storage.
+pub fn clear_pending_action(env: &Env, action_id: u64) {
+    env.storage()
+        .temporary()
+        .remove(&DataKey::PendingAction(action_id));
+}
+
+/// Returns `true` if a pending multisig action with the given ID exists.
+pub fn has_pending_action(env: &Env, action_id: u64) -> bool {
+    env.storage()
+        .temporary()
+        .has(&DataKey::PendingAction(action_id))
+}
+
+/// Allocates and returns the next pending-action ID.
+///
+/// The counter is stored in instance storage and is monotonic, so action IDs
+/// are never reused even after an action is executed or expires.
+///
+/// # Errors
+/// - [`ContractError::ProposalCountOverflow`] if the counter would exceed `u64::MAX`.
+pub fn next_pending_action_id(env: &Env) -> Result<u64, ContractError> {
+    let current: u64 = env
+        .storage()
+        .instance()
+        .get(&DataKey::PendingActionCount)
+        .unwrap_or(0);
+    let n = current
+        .checked_add(1)
+        .ok_or(ContractError::ProposalCountOverflow)?;
+    env.storage()
+        .instance()
+        .set(&DataKey::PendingActionCount, &n);
+    Ok(n)
 }

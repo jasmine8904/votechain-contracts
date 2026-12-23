@@ -28,7 +28,7 @@
  *   proposal_id    Filter by affected proposal ID
  */
 
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import { adminAuth } from "../middleware/adminAuth";
 import {
   query,
@@ -37,6 +37,74 @@ import {
 } from "../services/auditLogService";
 
 const router = Router();
+
+/**
+ * Strict, dedicated rate limiter for the admin audit-log endpoint.
+ *
+ * Audit logs are sensitive, so this endpoint gets a much tighter budget than
+ * the global limiter: a low number of requests per minute per admin address
+ * (falling back to the client IP when no admin identity is available).
+ */
+const AUDIT_LOG_RATE_LIMIT_MAX = 20;
+const AUDIT_LOG_RATE_LIMIT_WINDOW_MS = 60_000;
+
+interface RateLimitBucket {
+  count: number;
+  resetAt: number;
+}
+
+const rateLimitBuckets = new Map<string, RateLimitBucket>();
+
+function getRateLimitKey(req: Request): string {
+  const adminAddress = (req as Request & { adminAddress?: string }).adminAddress;
+  if (typeof adminAddress === "string" && adminAddress !== "") {
+    return `admin:${adminAddress}`;
+  }
+  return `ip:${req.ip ?? req.socket?.remoteAddress ?? "unknown"}`;
+}
+
+function auditLogRateLimiter(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const now = Date.now();
+  const key = getRateLimitKey(req);
+  let bucket = rateLimitBuckets.get(key);
+
+  if (!bucket || bucket.resetAt <= now) {
+    bucket = { count: 0, resetAt: now + AUDIT_LOG_RATE_LIMIT_WINDOW_MS };
+    rateLimitBuckets.set(key, bucket);
+  }
+
+  bucket.count += 1;
+
+  const remaining = Math.max(0, AUDIT_LOG_RATE_LIMIT_MAX - bucket.count);
+  const retryAfterSeconds = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+
+  res.setHeader("X-RateLimit-Limit", String(AUDIT_LOG_RATE_LIMIT_MAX));
+  res.setHeader("X-RateLimit-Remaining", String(remaining));
+  res.setHeader("X-RateLimit-Reset", String(Math.ceil(bucket.resetAt / 1000)));
+
+  if (bucket.count > AUDIT_LOG_RATE_LIMIT_MAX) {
+    res.setHeader("Retry-After", String(retryAfterSeconds));
+    res.status(429).json({
+      error: {
+        code: "RATE_LIMITED",
+        message: "Too many requests to the admin audit log. Please retry later.",
+        details: [],
+      },
+    });
+    return;
+  }
+
+  next();
+}
+
+/** Test helper: clears all rate-limit buckets. */
+export function resetAuditLogRateLimiter(): void {
+  rateLimitBuckets.clear();
+}
 
 /** Valid operation filter values, used for request validation. */
 const VALID_OPERATIONS = new Set<string>([
@@ -75,7 +143,11 @@ const VALID_OPERATIONS = new Set<string>([
  *
  * Response 401/403 — handled by adminAuth middleware.
  */
-router.get("/admin/audit-log", adminAuth, (req: Request, res: Response) => {
+router.get(
+  "/admin/audit-log",
+  adminAuth,
+  auditLogRateLimiter,
+  (req: Request, res: Response) => {
   // ── Parse & validate query params ──────────────────────────────────────
 
   // limit (default 50, max 100)
@@ -124,6 +196,8 @@ router.get("/admin/audit-log", adminAuth, (req: Request, res: Response) => {
 
   // ── Query the audit log ──────────────────────────────────────────────────
 
+  // `query` returns entries through the redacting service layer, so secret
+  // and token values are never exposed in the response payload.
   const result = query({
     limit,
     offset,
@@ -133,7 +207,8 @@ router.get("/admin/audit-log", adminAuth, (req: Request, res: Response) => {
   });
 
   return res.json(result);
-});
+  }
+);
 
 // Re-export for consumers that need the set of recognised admin event topics.
 // Includes the dashboard-driven operations (pause/unpause, transfer_admin,

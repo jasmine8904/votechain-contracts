@@ -13,7 +13,7 @@
 // limitations under the License.
 
 /**
- * Integration tests for webhook delivery retry logic (#227).
+ * Integration tests for webhook delivery retry logic (#227, #622).
  *
  * All outbound HTTP calls are intercepted by vi.mock so no real network
  * traffic is generated. The tests verify:
@@ -22,6 +22,9 @@
  *   2. Retry on 5xx response with exponential backoff
  *   3. Exhausted retries — returns false after MAX_RETRIES attempts
  *   4. notifyProposalStateChange fan-out tallies successes and failures
+ *   5. Backoff schedule is exactly [1000, 2000, 4000] ms (#622)
+ *   6. Dead-letter queue populated after final failure (#622)
+ *   7. Recovering endpoint resumes delivery without dead-lettering (#622)
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -30,6 +33,8 @@ import {
   sendWebhookWithRetry,
   notifyProposalStateChange,
   validateWebhookUrl,
+  getDeadLetterQueue,
+  _clearDeadLetterForTesting,
   type WebhookPayload,
   type WebhookRegistration,
 } from "../src/services/webhookService";
@@ -254,5 +259,177 @@ describe("validateWebhookUrl", () => {
 
   it("rejects a malformed URL", () => {
     expect(validateWebhookUrl("not-a-url")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Backoff schedule verification (#622)
+// ---------------------------------------------------------------------------
+
+describe("backoff schedule verification", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.clearAllTimers();
+    _clearDeadLetterForTesting();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("applies delays of exactly [1000, 2000, 4000] ms across three retries", async () => {
+    mockedAxios.post = vi.fn().mockReturnValue(httpError(503));
+
+    const setTimeoutSpy = vi.spyOn(global, "setTimeout");
+    const resultPromise = sendWebhookWithRetry(WEBHOOK_URL, SAMPLE_PAYLOAD);
+
+    await vi.advanceTimersByTimeAsync(1100);
+    await vi.advanceTimersByTimeAsync(2100);
+    await vi.advanceTimersByTimeAsync(4100);
+
+    await resultPromise;
+
+    const backoffDelays = setTimeoutSpy.mock.calls
+      .map((args) => args[1] as number)
+      .filter((d) => d >= 1000);
+
+    expect(backoffDelays).toEqual([1000, 2000, 4000]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Dead-letter queue (#622)
+// ---------------------------------------------------------------------------
+
+describe("dead-letter queue", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.clearAllTimers();
+    _clearDeadLetterForTesting();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const makeRegistrations = (urls: string[]): WebhookRegistration[] =>
+    urls.map((webhook_url, i) => ({
+      address: `GADDR${i}`,
+      webhook_url,
+      created_at: Date.now(),
+    }));
+
+  it("adds a registration to the dead-letter queue when all retries are exhausted", async () => {
+    mockedAxios.post = vi.fn().mockReturnValue(httpError(500));
+
+    expect(getDeadLetterQueue().size).toBe(0);
+
+    const resultPromise = notifyProposalStateChange(
+      makeRegistrations([WEBHOOK_URL]),
+      SAMPLE_PAYLOAD
+    );
+
+    await vi.advanceTimersByTimeAsync(1100);
+    await vi.advanceTimersByTimeAsync(2100);
+    await vi.advanceTimersByTimeAsync(4100);
+
+    const result = await resultPromise;
+
+    expect(result).toEqual({ successful: 0, failed: 1 });
+    expect(getDeadLetterQueue().size).toBe(1);
+    expect(getDeadLetterQueue().has(WEBHOOK_URL)).toBe(true);
+    expect(getDeadLetterQueue().get(WEBHOOK_URL)).toMatchObject({
+      webhook_url: WEBHOOK_URL,
+      address: "GADDR0",
+    });
+  });
+
+  it("dead-letters each exhausted endpoint independently when multiple fail", async () => {
+    const url1 = "https://fail1.example.com/hook";
+    const url2 = "https://fail2.example.com/hook";
+    mockedAxios.post = vi.fn().mockReturnValue(httpError(500));
+
+    const resultPromise = notifyProposalStateChange(
+      makeRegistrations([url1, url2]),
+      SAMPLE_PAYLOAD
+    );
+
+    await vi.advanceTimersByTimeAsync(1100);
+    await vi.advanceTimersByTimeAsync(2100);
+    await vi.advanceTimersByTimeAsync(4100);
+
+    await resultPromise;
+
+    expect(getDeadLetterQueue().has(url1)).toBe(true);
+    expect(getDeadLetterQueue().has(url2)).toBe(true);
+  });
+
+  it("does not dead-letter a registration whose delivery succeeds", async () => {
+    mockedAxios.post = vi.fn().mockReturnValueOnce(ok(200));
+
+    await notifyProposalStateChange(
+      makeRegistrations([WEBHOOK_URL]),
+      SAMPLE_PAYLOAD
+    );
+
+    expect(getDeadLetterQueue().size).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Recovering endpoint (#622)
+// ---------------------------------------------------------------------------
+
+describe("recovering endpoint", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.clearAllTimers();
+    _clearDeadLetterForTesting();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const makeRegistration = (url: string): WebhookRegistration => ({
+    address: "GRECOVERY0",
+    webhook_url: url,
+    created_at: Date.now(),
+  });
+
+  it("delivers successfully and skips dead-lettering when the endpoint recovers before retries are exhausted", async () => {
+    // Fail twice, then succeed on the third attempt (still within MAX_RETRIES=3)
+    mockedAxios.post = vi.fn()
+      .mockImplementationOnce(() => httpError(503))
+      .mockImplementationOnce(() => httpError(503))
+      .mockImplementationOnce(() => ok(200));
+
+    const resultPromise = notifyProposalStateChange(
+      [makeRegistration(WEBHOOK_URL)],
+      SAMPLE_PAYLOAD
+    );
+
+    // First retry delay: 1000 ms
+    await vi.advanceTimersByTimeAsync(1100);
+    // Second retry delay: 2000 ms
+    await vi.advanceTimersByTimeAsync(2100);
+
+    const result = await resultPromise;
+
+    expect(result).toEqual({ successful: 1, failed: 0 });
+    expect(mockedAxios.post).toHaveBeenCalledTimes(3);
+    expect(getDeadLetterQueue().size).toBe(0);
+  });
+
+  it("returns true from sendWebhookWithRetry when the endpoint recovers on any retry", async () => {
+    mockedAxios.post = vi.fn()
+      .mockReturnValueOnce(httpError(502))
+      .mockReturnValueOnce(ok(200));
+
+    const resultPromise = sendWebhookWithRetry(WEBHOOK_URL, SAMPLE_PAYLOAD);
+    await vi.advanceTimersByTimeAsync(1100);
+
+    expect(await resultPromise).toBe(true);
+    expect(mockedAxios.post).toHaveBeenCalledTimes(2);
   });
 });

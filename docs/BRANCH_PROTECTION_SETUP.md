@@ -6,7 +6,7 @@ This guide explains how to configure GitHub branch protection on the `main` bran
 
 Branch protection rules help maintain code quality and security by:
 - Requiring pull request reviews before merging
-- Requiring passing CI/CD checks (Build & Test, Build WASM)
+- Requiring passing CI/CD checks (Build & Test, Build WASM, CodeQL analysis, and the CodeQL severity gate)
 - Preventing force pushes and deletions
 - Dismissing stale reviews when new commits are pushed
 - Enforcing protection rules for repository administrators
@@ -32,6 +32,8 @@ chmod +x scripts/setup-branch-protection.sh
 2. Enables required status checks:
    - `Build & Test` - Ensures all tests pass
    - `Build WASM` - Ensures WASM compilation succeeds
+   - `Analyze (javascript-typescript)` - CodeQL static analysis (from `.github/workflows/codeql.yml`)
+   - `Block on critical/high findings` - Fails the PR when CodeQL reports a new high or critical finding
 3. Requires at least 1 pull request review before merge
 4. Dismisses stale reviews when new commits are pushed
 5. Prevents force pushes and branch deletion
@@ -59,6 +61,8 @@ If you prefer to configure manually:
 - Required checks:
   - `Build & Test`
   - `Build WASM`
+  - `Analyze (javascript-typescript)`
+  - `Block on critical/high findings`
 - Require branches to be up to date before merging: ✓
 
 ✅ **Require branches to be up to date before merging**
@@ -83,7 +87,7 @@ gh api repos/:owner/:repo/branches/main/protection
 ```
 
 Expected output should show:
-- `required_status_checks` with `contexts` including Build & Test and Build WASM
+- `required_status_checks` with `contexts` including Build & Test, Build WASM, `Analyze (javascript-typescript)` and `Block on critical/high findings`
 - `required_pull_request_reviews` with `required_approving_review_count: 1`
 - `enforce_admins: true`
 - `allow_force_pushes: false`
@@ -101,7 +105,12 @@ gh api \
 {
   "required_status_checks": {
     "strict": true,
-    "contexts": ["Build & Test", "Build WASM"]
+    "contexts": [
+      "Build & Test",
+      "Build WASM",
+      "Analyze (javascript-typescript)",
+      "Block on critical/high findings"
+    ]
   },
   "required_pull_request_reviews": {
     "dismissal_restrictions": {},
@@ -128,6 +137,43 @@ EOF
 - Ensure the CI workflow has run successfully at least once
 - Check the workflow name matches exactly (case-sensitive)
 - Wait a few minutes after workflow completion for status checks to register
+- For CodeQL, the `Analyze (javascript-typescript)` check only appears after `.github/workflows/codeql.yml` has run at least once on a pull request or on `main`; the `Block on critical/high findings` check is produced by the same workflow and is only reported when the analysis job completes
+- If the CodeQL checks never appear, confirm CodeQL is enabled under Settings → Code security and analysis
+
+## CodeQL Findings Triage
+
+CodeQL runs on every pull request and on pushes to `main`. A new **high** or **critical** finding fails the `Block on critical/high findings` check and blocks merge until it is fixed or explicitly triaged.
+
+### Triaging existing findings into issues
+
+1. Open the repository's **Security → Code scanning alerts** page and filter by severity (`critical`, `high`).
+2. For each alert that is not fixed in the same PR, create a tracking issue using the `codeql` and severity labels:
+
+```bash
+gh issue create \
+  --title "CodeQL: <rule name> in <file>" \
+  --label "security,codeql,severity:high" \
+  --body "Alert: <link to code scanning alert>
+Rule: <rule id>
+Severity: <high|critical>
+Location: <file>:<line>
+
+## Remediation
+<short description of the fix>"
+```
+
+3. Use the following severity labels (create them once if missing):
+
+```bash
+gh label create "severity:critical" --color "b60205" --description "CodeQL critical finding"
+gh label create "severity:high"     --color "d93f0b" --description "CodeQL high finding"
+gh label create "severity:medium"   --color "fbca04" --description "CodeQL medium finding"
+gh label create "severity:low"      --color "0e8a16" --description "CodeQL low finding"
+gh label create "codeql"            --color "5319e7" --description "CodeQL code scanning"
+```
+
+4. Dismiss alerts that are false positives or accepted risks directly in the code scanning UI, recording the reason (e.g. "Used in tests") so the dismissal is auditable.
+5. Link each issue back to its alert and close the issue once the alert is resolved or dismissed.
 
 ### Rule creation fails
 - The branch must exist (usually not an issue for main)
@@ -149,3 +195,4 @@ gh api \
 - [GitHub CLI Documentation](https://cli.github.com/manual/)
 - [GitHub Branch Protection Rules](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/managing-a-branch-protection-rule)
 - [GitHub API: Branch Protection](https://docs.github.com/en/rest/reference/repos#update-branch-protection)
+- [CodeQL Code Scanning](https://docs.github.com/en/code-security/code-scanning/introduction-to-code-scanning/about-code-scanning)

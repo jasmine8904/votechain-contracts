@@ -28,6 +28,16 @@
  *   threshold), it calls suspendKey().  The key is marked "suspended" and
  *   subsequent requests using it are rejected with 403 SUSPENDED_KEY.
  *   Keys can be reinstated with reinstateKey() (admin-only endpoint).
+ *
+ * Secrets-deletion policy (issue #654):
+ *   Rotated secrets are revoked, not merely superseded.  On rotation the old
+ *   key hash is moved to a "pending revocation" record with an expiry of
+ *   API_KEY_ROTATION_GRACE_PERIOD_SECONDS (default 24h, documented in
+ *   docs/runbooks/rotate-admin.md).  During the grace period the old key
+ *   continues to authenticate so callers can roll over; once the grace
+ *   period elapses the lookup index entry expires and the old key fails
+ *   authentication.  purgeExpiredRotatedKeys() (and the lazy check in
+ *   resolveApiKey) removes any remaining hash/metadata for expired records.
  */
 
 import crypto from "node:crypto";
@@ -42,6 +52,21 @@ const KEY_PREFIX_LENGTH = 8;
 /** Redis key TTL for metadata — 0 means no expiry (keys live forever until revoked). */
 const META_TTL_SECONDS = 0;
 
+/**
+ * Grace period (seconds) during which a rotated-out key may still be used.
+ * Documented in docs/runbooks/rotate-admin.md; override with the
+ * API_KEY_ROTATION_GRACE_PERIOD_SECONDS environment variable.
+ */
+export const DEFAULT_ROTATION_GRACE_PERIOD_SECONDS = 24 * 60 * 60; // 24 hours
+
+export function getRotationGracePeriodSeconds(): number {
+  const raw = process.env.API_KEY_ROTATION_GRACE_PERIOD_SECONDS;
+  if (!raw) return DEFAULT_ROTATION_GRACE_PERIOD_SECONDS;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_ROTATION_GRACE_PERIOD_SECONDS;
+  return parsed;
+}
+
 // ── Types ──────────────────────────────────────────────────────────────────
 
 export type ApiKeyStatus = "active" | "suspended" | "revoked";
@@ -54,6 +79,8 @@ export interface ApiKeyMeta {
   status: ApiKeyStatus;
   suspendedAt?: string; // ISO-8601, set when status becomes "suspended"
   keyPrefix: string;   // First 8 chars of the raw key (for identification)
+  /** ISO-8601 time at which a rotated-out key is revoked (grace period end). */
+  revokeAfter?: string;
 }
 
 export interface CreateKeyResult {
@@ -73,6 +100,12 @@ function redisKeyHash(id: string): string {
 function redisKeyLookup(sha256: string): string {
   return `apikey:lookup:${sha256}`;
 }
+/** Pending-revocation record for a rotated-out key hash. */
+function redisKeyPendingRevocation(sha256: string): string {
+  return `apikey:pending-revocation:${sha256}`;
+}
+/** Set of key IDs that have a rotated-out secret pending revocation. */
+const PENDING_REVOCATION_INDEX = "apikey:pending-revocation:index";
 
 /** Generate a cryptographically random API key with a recognisable prefix. */
 function generateRawKey(): string {
@@ -135,10 +168,12 @@ export async function createApiKey(owner: string, label: string): Promise<Create
 }
 
 /**
- * Rotate an existing key: invalidates the old key and issues a new one.
+ * Rotate an existing key: issues a new one and schedules revocation of the
+ * old secret after the documented grace period.
  *
  * - Only keys with status "active" or "suspended" can be rotated.
- * - The old raw key is immediately invalid after rotation.
+ * - The old raw key remains valid only until the grace period elapses, after
+ *   which it is revoked and fails authentication.
  *
  * Returns the new raw key (shown once).
  */
@@ -150,15 +185,25 @@ export async function rotateApiKey(id: string): Promise<CreateKeyResult> {
   if (!meta) throw new Error("Key not found");
   if (meta.status === "revoked") throw new Error("Cannot rotate a revoked key");
 
-  // Remove the old lookup index so the old key no longer authenticates.
+  const graceSeconds = getRotationGracePeriodSeconds();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const revokeAfter = new Date(nowMs + graceSeconds * 1000).toISOString();
+
+  // Move the old lookup index into a pending-revocation record that expires
+  // when the grace period ends.  The old key keeps authenticating until then.
   const oldHash = await redis.get(redisKeyHash(id));
   if (oldHash) {
-    await redis.del(redisKeyLookup(oldHash));
+    if (graceSeconds <= 0) {
+      await redis.del(redisKeyLookup(oldHash));
+    } else {
+      await redis.set(redisKeyPendingRevocation(oldHash), id, { EX: graceSeconds });
+      await redis.sAdd(PENDING_REVOCATION_INDEX, id);
+    }
   }
 
   const rawKey = generateRawKey();
   const sha256 = hashKey(rawKey);
-  const now = new Date().toISOString();
 
   const updatedMeta: ApiKeyMeta = {
     ...meta,
@@ -166,6 +211,7 @@ export async function rotateApiKey(id: string): Promise<CreateKeyResult> {
     suspendedAt: undefined,
     createdAt: now, // reset createdAt to rotation time
     keyPrefix: rawKey.slice(0, KEY_PREFIX_LENGTH),
+    revokeAfter,
   };
 
   const pipeline = redis.multi();
@@ -173,6 +219,7 @@ export async function rotateApiKey(id: string): Promise<CreateKeyResult> {
     status: "active",
     createdAt: now,
     keyPrefix: rawKey.slice(0, KEY_PREFIX_LENGTH),
+    revokeAfter,
   });
   // Clear suspendedAt if it existed
   pipeline.hDel(redisKeyMeta(id), "suspendedAt");
@@ -180,8 +227,49 @@ export async function rotateApiKey(id: string): Promise<CreateKeyResult> {
   pipeline.set(redisKeyLookup(sha256), id);
   await pipeline.exec();
 
-  log("info", "api key rotated", { id });
+  log("info", "api key rotated", { id, revokeAfter, graceSeconds });
   return { meta: updatedMeta, rawKey };
+}
+
+/**
+ * Purge rotated-out secrets whose grace period has elapsed.
+ *
+ * Removes the pending-revocation record and any stale lookup index entry so
+ * the old key can no longer authenticate.  Safe to call repeatedly (e.g. from
+ * a scheduled job or the rotation runbook).
+ *
+ * Returns the number of pending records purged.
+ */
+export async function purgeExpiredRotatedKeys(): Promise<number> {
+  const redis = getRedis();
+  if (!redis?.isOpen) throw new Error("Redis unavailable");
+
+  const ids = await redis.sMembers(PENDING_REVOCATION_INDEX);
+  let purged = 0;
+
+  for (const id of ids) {
+    const meta = await getApiKeyMeta(id);
+    const revokeAfterMs = meta?.revokeAfter ? Date.parse(meta.revokeAfter) : NaN;
+    const expired = !Number.isFinite(revokeAfterMs) || revokeAfterMs <= Date.now();
+    if (!expired) continue;
+
+    // The pending record has expired; drop any lookup entry still pointing at
+    // this key ID so the old secret fails authentication.
+    const currentHash = await redis.get(redisKeyHash(id));
+    if (currentHash) {
+      const lookupId = await redis.get(redisKeyLookup(currentHash));
+      if (lookupId === id) {
+        await redis.del(redisKeyLookup(currentHash));
+      }
+    }
+    await redis.sRem(PENDING_REVOCATION_INDEX, id);
+    purged += 1;
+  }
+
+  if (purged > 0) {
+    log("info", "purged expired rotated api keys", { purged });
+  }
+  return purged;
 }
 
 /**
@@ -258,6 +346,7 @@ export async function getApiKeyMeta(id: string): Promise<ApiKeyMeta | null> {
     status: (raw.status as ApiKeyStatus) ?? "active",
     suspendedAt: raw.suspendedAt || undefined,
     keyPrefix: raw.keyPrefix ?? "",
+    revokeAfter: raw.revokeAfter || undefined,
   };
 }
 
@@ -275,5 +364,21 @@ export async function resolveApiKey(rawKey: string): Promise<ApiKeyMeta | null> 
   const id = await redis.get(redisKeyLookup(sha256));
   if (!id) return null;
 
-  return getApiKeyMeta(id);
+  const meta = await getApiKeyMeta(id);
+  if (!meta) return null;
+
+  // Enforce the secrets-deletion policy: a rotated-out secret must fail
+  // authentication once its grace period has elapsed, even if the pending
+  // revocation record has not yet been purged.
+  if (meta.revokeAfter) {
+    const revokeAfterMs = Date.parse(meta.revokeAfter);
+    if (Number.isFinite(revokeAfterMs) && revokeAfterMs <= Date.now()) {
+      await redis.del(redisKeyLookup(sha256));
+      await redis.sRem(PENDING_REVOCATION_INDEX, id);
+      log("info", "rejected expired rotated api key", { id, revokeAfter: meta.revokeAfter });
+      return null;
+    }
+  }
+
+  return meta;
 }

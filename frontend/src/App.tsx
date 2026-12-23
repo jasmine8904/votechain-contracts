@@ -26,6 +26,8 @@ import { useTransactionStatus } from "./hooks/useTransactionStatus";
 import { TransactionToast } from "./components/TransactionToast";
 import { useWallet } from "./hooks/useWallet";
 import { useContractAdmin } from "./hooks/useContractAdmin";
+import { NotificationProvider } from "./context/NotificationContext";
+import { OnboardingTour } from "./components/OnboardingTour";
 
 /**
  * Page components — consumed lazily to keep the initial bundle small.
@@ -41,6 +43,9 @@ const Simulate = React.lazy(() => import('./pages/Simulate'));
 const CreateProposal = React.lazy(() => import('./pages/CreateProposal'));
 const Leaderboard = React.lazy(() => import('./pages/Leaderboard'));
 const AdminDashboard = React.lazy(() => import('./pages/AdminDashboard'));
+const GovernanceCalendar = React.lazy(() =>
+  import('./pages/GovernanceCalendar').then((m) => ({ default: m.GovernanceCalendar ?? m.default }))
+);
 const NotFound = React.lazy(() => import('./pages/NotFound'));
 
 /**
@@ -234,6 +239,16 @@ function AppRoutes() {
                 }
               />
             )}
+            {/* Issue #797 — Governance calendar */}
+            <Route
+              path="/calendar"
+              element={
+                <ErrorBoundary section="GovernanceCalendar">
+                  <PageTitle title="Governance Calendar" />
+                  <GovernanceCalendar />
+                </ErrorBoundary>
+              }
+            />
             <Route
               path="*"
               element={
@@ -246,6 +261,8 @@ function AppRoutes() {
           </Routes>
         </React.Suspense>
       </main>
+      {/* Issue #695 — first-visit onboarding tour (dismissible, replayable) */}
+      <OnboardingTour />
     </>
   );
 }
@@ -253,9 +270,11 @@ function AppRoutes() {
 export default function App() {
   return (
     <ErrorBoundary section="App">
-      <BrowserRouter>
-        <AppRoutes />
-      </BrowserRouter>
+      <NotificationProvider>
+        <BrowserRouter>
+          <AppRoutes />
+        </BrowserRouter>
+      </NotificationProvider>
     </ErrorBoundary>
   );
 }
