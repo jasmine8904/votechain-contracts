@@ -66,6 +66,8 @@ export interface AppendInput {
   operation: AdminOperation;
   proposal_id: number | null;
   tx_hash: string;
+  /** Optional free-form metadata; sensitive values are redacted on append. */
+  metadata?: Record<string, unknown>;
 }
 
 /** Query options for filtering and paginating the audit log. */

@@ -10,6 +10,9 @@
 # `propose` is signed by the current admin key and emits the on-chain
 # `admin_transfer_proposed` (admprop) audit event. `accept` is signed by the
 # nominee and must be executed within the window (default 48h).
+#
+# Non-interactive / CI mode: set ROTATE_ADMIN_ASSUME_YES=1 to bypass the
+# interactive confirmation prompts.
 set -euo pipefail
 
 NETWORK="${NETWORK:-testnet}"
@@ -62,6 +65,11 @@ check_funded() {
 
 confirm() {
   local prompt="$1" expected="$2" answer
+  # Non-interactive / CI mode: set ROTATE_ADMIN_ASSUME_YES=1 to skip the prompt.
+  if [[ "${ROTATE_ADMIN_ASSUME_YES:-}" == "1" ]]; then
+    echo "$prompt<assumed yes via ROTATE_ADMIN_ASSUME_YES>"
+    return 0
+  fi
   read -r -p "$prompt" answer
   [[ "$answer" == "$expected" ]] || die "confirmation mismatch — aborting"
 }
@@ -107,6 +115,9 @@ case "$STEP" in
     echo "✓ Accepted. An 'admxfer' event was emitted; $new_addr is now admin."
     echo "  Next: archive/revoke the old admin key material (see SEC-006 runbook)."
     ;;
+
+  # Non-interactive / CI mode: set ROTATE_ADMIN_ASSUME_YES=1 to bypass the
+  # interactive confirmation prompts.
 
   *)
     sed -n '2,12p' "$0"; exit 1 ;;

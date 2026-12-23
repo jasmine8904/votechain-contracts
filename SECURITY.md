@@ -71,6 +71,42 @@ For sensitive details (working exploits, private data), encrypt your report:
 
 ---
 
+## Dependency Vulnerability Triage (Dependabot)
+
+Dependabot is configured in `.github/dependabot.yml`. Alerts and automated pull requests are triaged using the following policy.
+
+### Severity labelling
+
+Every Dependabot alert is labelled by severity so it can be filtered and tracked:
+
+| Severity | Label |
+|----------|-------|
+| Critical | `security`, `dependabot`, `severity:critical` |
+| High | `security`, `dependabot`, `severity:high` |
+| Medium | `security`, `dependabot`, `severity:medium` |
+| Low | `security`, `dependabot`, `severity:low` |
+
+Labels are applied automatically by the triage workflow (`.github/workflows/dependabot-triage.yml`) and may be adjusted by a maintainer if the advisory is re-scored.
+
+### Ownership
+
+- **Critical** advisories are auto-assigned to the repository security owner (`@veracindarella`) so they are never left unowned.
+- **High** advisories are assigned to the maintainer on rotation during the weekly triage review.
+- **Medium / Low** advisories are tracked in the dependency backlog and picked up in the normal release cycle.
+
+### Remediation SLA
+
+| Severity | Target remediation |
+|----------|--------------------|
+| Critical | **≤ 7 days** from alert |
+| High | **≤ 30 days** from alert |
+| Medium | **≤ 60 days** from alert |
+| Low | Next scheduled release |
+
+If an advisory cannot be remediated within its SLA (for example, no patched version exists upstream), the maintainer records the rationale on the alert, applies a documented mitigation or accepted-risk note, and re-evaluates at the next triage review.
+
+---
+
 ## Incident Response
 
 When a vulnerability is confirmed or an exploit is observed on a live deployment:

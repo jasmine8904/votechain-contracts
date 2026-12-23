@@ -246,7 +246,10 @@ export function GovernanceDashboard() {
         </p>
       )}
 
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 16, marginBottom: 24 }}>
+      <div
+        data-tour="dashboard-stats"
+        style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 16, marginBottom: 24 }}
+      >
         <StatTile label="30-day pass rate" value={`${Math.round(stats.passRate * 100)}%`} />
         <StatTile label="Retained voters (>50% of proposals)" value={String(stats.voterRetention.length)} />
       </div>
@@ -254,7 +257,7 @@ export function GovernanceDashboard() {
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 24 }}>
 
         {/* Proposals by state */}
-        <section aria-labelledby="pie-heading" style={cardStyle}>
+        <section aria-labelledby="pie-heading" data-tour="proposals-by-state" style={cardStyle}>
           <h2 id="pie-heading" style={h2Style}>Proposals by State</h2>
           <p style={{ fontSize: 13, color: "#aaa" }}>Total: {totalProposals}</p>
           <PieChart data={stats.byState} />
@@ -267,7 +270,7 @@ export function GovernanceDashboard() {
         </section>
 
         {/* Avg quorum achievement */}
-        <section aria-labelledby="quorum-heading" style={cardStyle}>
+        <section aria-labelledby="quorum-heading" data-tour="quorum-achievement" style={cardStyle}>
           <h2 id="quorum-heading" style={h2Style}>Avg Quorum Achievement</h2>
           <div style={{ fontSize: 48, fontWeight: 700, color: "#66bb6a" }}>
             {stats.avgQuorumAchievement}%
@@ -278,7 +281,11 @@ export function GovernanceDashboard() {
         </section>
 
         {/* Top 10 voters */}
-        <section aria-labelledby="voters-heading" style={{ ...cardStyle, gridColumn: "1 / -1" }}>
+        <section
+          aria-labelledby="voters-heading"
+          data-tour="voting-weight"
+          style={{ ...cardStyle, gridColumn: "1 / -1" }}
+        >
           <h2 id="voters-heading" style={h2Style}>Top 10 Voters by Vote Weight</h2>
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
             <thead>

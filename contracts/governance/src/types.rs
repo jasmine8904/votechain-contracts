@@ -125,6 +125,24 @@ pub enum ContractError {
     InvalidTemplateId = 52,
     /// 53 – New quorum is below the configured minimum quorum floor (MIN_QUORUM_BPS)
     QuorumBelowFloor = 53,
+    /// 54 – Admin action requires M-of-N multisig approval
+    MultisigRequired = 54,
+    /// 55 – Multisig threshold is invalid (zero, or greater than the admin set size)
+    InvalidThreshold = 55,
+    /// 56 – Admin set is invalid (empty, too large, or contains duplicates)
+    InvalidAdminSet = 56,
+    /// 57 – Caller is not a member of the multisig admin set
+    NotMultisigAdmin = 57,
+    /// 58 – Pending multisig action with the given ID does not exist
+    ActionNotFound = 58,
+    /// 59 – Pending multisig action has expired
+    ActionExpired = 59,
+    /// 60 – Caller has already approved this pending action
+    AlreadyApproved = 60,
+    /// 61 – Pending action has not reached the required approval threshold
+    ThresholdNotMet = 61,
+    /// 62 – Pending action has already been executed
+    ActionAlreadyExecuted = 62,
 }
 
 /// Different types of proposals the governance contract supports.
@@ -250,6 +268,27 @@ pub struct PendingMultisigAction {
     pub approvals: soroban_sdk::Vec<Address>,
     /// Unix timestamp after which this action expires.
     pub expires_at: u64,
+}
+
+/// Stored record of a pending multisig action (ADR-007).
+///
+/// A member of the multisig admin set proposes an action; other members
+/// approve it until the configured M-of-N threshold is reached, at which
+/// point the action may be executed. A single key can never execute a
+/// privileged action on its own.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct PendingAction {
+    /// The privileged action awaiting approval.
+    pub action: MultisigAction,
+    /// Multisig admin who proposed the action.
+    pub proposer: Address,
+    /// Multisig admins who have approved the action so far.
+    pub approvals: soroban_sdk::Vec<Address>,
+    /// Unix timestamp at which the action was proposed.
+    pub created_at: u64,
+    /// Unix timestamp after which the action can no longer be approved or executed.
+    pub expiry: u64,
 }
 
 /// Configuration for a voting token in multi-asset voting.
@@ -463,6 +502,27 @@ pub enum DataKey {
     /// `0` means use the default of `MIN_QUORUM_BPS` (10 = 0.1% of supply).
     /// Set during `initialize`; enforced by `update_quorum`.
     MinQuorumBps,
+
+    /// The set of addresses that make up the multisig admin group (instance storage).
+    /// Key space: singleton — only one `MultisigAdmins` entry exists.
+    MultisigAdmins,
+
+    /// Number of approvals (M) required to execute a multisig action (instance storage).
+    /// Key space: singleton — only one `MultisigThreshold` entry exists.
+    MultisigThreshold,
+
+    /// Whether multisig admin mode is enabled (instance storage).
+    /// When enabled, privileged admin actions must go through the multisig path.
+    /// Key space: singleton — only one `MultisigEnabled` entry exists.
+    MultisigEnabled,
+
+    /// A pending multisig action keyed by its action ID (persistent storage).
+    /// Key space: one entry per unique action ID.
+    PendingAction(u64),
+
+    /// Monotonic counter used to assign pending action IDs (instance storage).
+    /// Key space: singleton — only one `PendingActionCount` entry exists.
+    PendingActionCount,
 }
 
 #[contracttype]

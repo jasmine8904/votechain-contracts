@@ -4,10 +4,12 @@
 |---|---|
 | Record type | Security investigation |
 | Date | 2026-09-26 |
-| Status | Same-transaction risk mitigated by execution model; token recycling risk accepted for now |
-| Severity | Medium residual risk |
+| Status | Resolved — same-transaction risk mitigated by execution model; cross-transaction token recycling risk accepted with rationale |
+| Severity | Medium residual risk (accepted) |
 | Affected components | `contracts/governance/src/lib.rs` → `cast_vote`, `cast_vote_with_delegators` |
 | Reporter / reviewer | Not recorded |
+| Closing issue | #633 |
+=======
 
 Format: [SEC template](SEC-TEMPLATE.md).
 
@@ -24,6 +26,9 @@ Issue KI-001 in `docs/security/known-issues.md` claims that vote weight recyclin
 4. ✅ Soroban's sequential execution within a transaction block prevents same-transaction attacks.
 
 **Recommendation:** Update KI-001 status from "mitigated by snapshots" (which is incorrect) to "accepted residual risk; planning SC-020 snapshot mechanism for v0.2.0."
+
+**Decision (closing #633):** The same-transaction flash-loan vector is blocked by Soroban's atomic execution model and the `has_voted` guard, and is covered by regression tests. Cross-transaction token recycling is **accepted as residual risk** for v0.1.x with the rationale in §5; SC-020 (snapshot-before-vote / lock window) remains the planned long-term mitigation. See §9 for the closing record.
+=======
 
 ---
 
@@ -164,6 +169,11 @@ Both tests pass, confirming that:
 - Within a single transaction, the attack is impossible.
 - Across transactions, token recycling is possible but detectable and rate-limited by proposal voting windows.
 
+**Regression tests for the #633 decision:**
+- `test_single_transaction_prevents_double_voting` — asserts the flash-loan vector (borrow → vote → repay → vote again in one transaction) is blocked by the `has_voted` guard and atomic rollback.
+- `test_flash_loan_attack_across_transactions_demonstration` — documents the accepted residual cross-transaction recycling behaviour so any future snapshot/lock-window mitigation (SC-020) can be verified against it.
+=======
+
 ---
 
 ## 5. Risk Assessment
@@ -213,6 +223,9 @@ Cross-transaction token recycling remains possible but is detectable on-chain.
 Implement balance snapshots at proposal creation time to lock vote weight.
 ```
 
+**Final decision (closing #633):** The KI-001 entry above is the accepted wording. The live-balance implementation is retained for v0.1.x; the "mitigated by vote weight snapshots" claim must be removed from any issue/PR text that still carries it. No snapshot-before-vote or lock-window change is implemented in this issue — the residual risk is explicitly accepted (see §5 and §9) and tracked as SC-020.
+=======
+
 ### 6.2 Plan SC-020 for v0.2.0
 
 - Evaluate snapshot storage approach: token contract integration vs. off-chain indexing.
@@ -244,4 +257,19 @@ The current VoteChain governance contract is **secure against flash-loan attacks
 The claimed mitigation in KI-001 ("mitigated by vote weight snapshots") is **inaccurate**—the current implementation uses live balances, not snapshots. However, the risk is acceptably mitigated by Soroban's execution model for v0.1.x.
 
 **SC-020 (snapshot mechanism) remains the recommended long-term solution** to align with industry best practices and eliminate the residual token recycling risk entirely.
+
+---
+
+## 9. Decision Record & Closing Issues
+
+| Field | Value |
+|---|---|
+| Decision | Same-transaction flash-loan vector blocked by execution model + `has_voted`; cross-transaction token recycling accepted as residual risk |
+| Mitigation implemented | None beyond existing `has_voted` guard and atomic execution (no snapshot-before-vote / lock window in v0.1.x) |
+| Accepted risk rationale | Recycling requires multiple controlled addresses, is fully visible on-chain (token transfers + per-voter vote records), is bounded to the proposal voting window, and cannot be amplified within a single transaction |
+| Regression tests | `test_single_transaction_prevents_double_voting`, `test_flash_loan_attack_across_transactions_demonstration` (`contracts/governance/src/test.rs`) |
+| Follow-up | SC-020 — snapshot-before-vote / lock window for v0.2.0 |
+| Closing issues | #633 |
+| Closed on | 2026-09-26 |
+=======
 

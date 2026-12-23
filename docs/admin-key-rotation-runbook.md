@@ -207,6 +207,43 @@ check the contract source and the relevant ADR.
 - [ ] `CURRENT_ADMIN` identity removed from shared keystores if applicable.
 - [ ] Incident or change ticket closed with transaction hashes recorded.
 - [ ] Relevant secrets in CI/CD environments updated to the new admin key.
+- [ ] JWT signing-key rotation verified with the automated test (see
+      [JWT signing-key rotation test](#jwt-signing-key-rotation-test) below).
+
+---
+
+## JWT signing-key rotation test
+
+Admin sessions are authenticated with JWTs signed by the admin signing key.
+Rotating that key uses an **overlap window**: the previous key stays in the
+verification set alongside the new key so that tokens issued before the
+rotation remain valid until they expire, and the old key is dropped from the
+verification set once its expiry passes.
+
+This behaviour is covered by an automated test:
+
+- [`backend/tests/auth.test.ts`](../backend/tests/auth.test.ts)
+
+The test rotates the JWT signing key and asserts that:
+
+1. **During the overlap window**, tokens signed with the old key and tokens
+   signed with the new key are both accepted.
+2. **After the old key's expiry**, tokens signed with the old key are rejected,
+   while tokens signed with the new key continue to be accepted.
+
+Run it before a rotation (to confirm the current configuration is sound) and
+again after the rotation (to confirm the overlap window behaves as expected):
+
+```bash
+npm test -- backend/tests/auth.test.ts
+# or, from the backend workspace:
+cd backend && npm test -- tests/auth.test.ts
+```
+
+If the test fails after a rotation, treat it as a rotation incident: re-check
+that the new key is active, that the old key is still present in the
+verification set until its expiry, and that the expiry timestamp is set
+correctly.
 
 ---
 

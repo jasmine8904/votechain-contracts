@@ -22,6 +22,132 @@ import { getDelegation } from "../utils/contract";
 import { decodeFullDescriptionCid, fetchFromIpfs } from "../utils/ipfs";
 import { sanitizeText } from "../utils/sanitize";
 
+interface ParameterChange {
+  key: string;
+  currentValue: string;
+  proposedValue: string;
+}
+
+interface ProposalWithParamChange {
+  parameterChange?: Partial<ParameterChange> | null;
+  parameter_change?: Partial<ParameterChange> | null;
+  description?: string;
+}
+
+function normalizeParamChange(raw: Partial<ParameterChange> | null | undefined): ParameterChange | null {
+  if (!raw) return null;
+  const key = typeof raw.key === "string" ? raw.key.trim() : "";
+  const currentValue = raw.currentValue != null ? String(raw.currentValue) : "";
+  const proposedValue = raw.proposedValue != null ? String(raw.proposedValue) : "";
+  if (!key || (!currentValue && !proposedValue)) return null;
+  return { key, currentValue, proposedValue };
+}
+
+/**
+ * Fallback parser for parameter-change proposals whose payload is not exposed
+ * on the proposal object. Expects a line of the form:
+ *   Parameter change: <key> from <current> to <proposed>
+ * or
+ *   Parameter change: <key>: <current> -> <proposed>
+ */
+function parseParamChangeFromDescription(description: string | undefined): ParameterChange | null {
+  if (!description) return null;
+  const line = description
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => /^parameter\s+change\s*:/i.test(l));
+  if (!line) return null;
+  const body = line.replace(/^parameter\s+change\s*:/i, "").trim();
+  const arrowMatch = body.match(/^(.+?)\s*:\s*(.*?)\s*->\s*(.*)$/);
+  if (arrowMatch) {
+    const [, key, currentValue, proposedValue] = arrowMatch;
+    if (key.trim()) return { key: key.trim(), currentValue: currentValue.trim(), proposedValue: proposedValue.trim() };
+  }
+  const fromToMatch = body.match(/^(.+?)\s+from\s+(.*?)\s+to\s+(.*)$/i);
+  if (fromToMatch) {
+    const [, key, currentValue, proposedValue] = fromToMatch;
+    if (key.trim()) return { key: key.trim(), currentValue: currentValue.trim(), proposedValue: proposedValue.trim() };
+  }
+  return null;
+}
+
+function getParameterChange(proposal: ProposalWithParamChange | undefined): ParameterChange | null {
+  if (!proposal) return null;
+  return (
+    normalizeParamChange(proposal.parameterChange) ??
+    normalizeParamChange(proposal.parameter_change) ??
+    parseParamChangeFromDescription(proposal.description)
+  );
+}
+
+/**
+ * Accessible before/after diff for parameter-change proposals (#693).
+ * Meaning is conveyed through explicit text labels ("Current", "Proposed",
+ * "was"/"becomes") and +/- prefixes, not color alone.
+ */
+function ParameterChangeDiff({ change }: { change: ParameterChange }) {
+  const { t } = useTranslation();
+  return (
+    <section
+      className="parameter-change-diff"
+      aria-labelledby="parameter-change-diff-heading"
+    >
+      <h2 id="parameter-change-diff-heading">{t("proposal.parameterChange.heading", "Parameter change")}</h2>
+      <p>
+        {t("proposal.parameterChange.configKey", "Config key")}:{" "}
+        <code className="parameter-change-key">{sanitizeText(change.key)}</code>
+      </p>
+      <table className="parameter-change-table">
+        <caption>
+          {t(
+            "proposal.parameterChange.caption",
+            "Before and after values for this parameter change proposal",
+          )}
+        </caption>
+        <thead>
+          <tr>
+            <th scope="col">{t("proposal.parameterChange.label", "Label")}</th>
+            <th scope="col">{t("proposal.parameterChange.value", "Value")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">
+              <span aria-hidden="true">− </span>
+              {t("proposal.parameterChange.current", "Current")}
+            </th>
+            <td>
+              <span className="visually-hidden">
+                {t("proposal.parameterChange.currentPrefix", "Current value:")}{" "}
+              </span>
+              <del>{sanitizeText(change.currentValue || "—")}</del>
+            </td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <span aria-hidden="true">+ </span>
+              {t("proposal.parameterChange.proposed", "Proposed")}
+            </th>
+            <td>
+              <span className="visually-hidden">
+                {t("proposal.parameterChange.proposedPrefix", "Proposed value:")}{" "}
+              </span>
+              <ins>{sanitizeText(change.proposedValue || "—")}</ins>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <p className="parameter-change-summary">
+        {sanitizeText(change.key)}{" "}
+        {t("proposal.parameterChange.was", "was")}{" "}
+        <strong>{sanitizeText(change.currentValue || "—")}</strong>{" "}
+        {t("proposal.parameterChange.becomes", "becomes")}{" "}
+        <strong>{sanitizeText(change.proposedValue || "—")}</strong>.
+      </p>
+    </section>
+  );
+}
+
 /**
  * Surfaces the connected wallet's delegation state for this proposal (#678).
  * When the wallet has delegated its voting power, direct voting is disabled
@@ -152,12 +278,14 @@ export default function ProposalDetail() {
   const { id } = useParams<{ id: string }>();
   const { proposals } = useProposals();
   const proposal = proposals?.find((p) => String(p.id) === id);
+  const parameterChange = getParameterChange(proposal as ProposalWithParamChange | undefined);
 
   return (
     <>
       <div>{t("proposal.title")}</div>
       <DelegationNotice proposalId={id} />
       <ProposalDescription description={proposal?.description} />
+      {parameterChange && <ParameterChangeDiff change={parameterChange} />}
       {proposal && (
         <QuorumProgressBar totalVotes={proposal.totalWeight} quorum={proposal.quorum} />
       )}

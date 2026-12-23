@@ -192,3 +192,96 @@ describe("admin auth (issue #517)", () => {
     });
   });
 });
+
+/**
+ * Tests for issue #646: JWT signing-key rotation (see
+ * docs/admin-key-rotation-runbook.md and scripts/rotate-admin.sh).
+ *
+ * - During the overlap window, tokens signed by the old and the new key are
+ *   both accepted.
+ * - Once the old key's overlap window has elapsed, old-key tokens are rejected
+ *   while new-key tokens keep working.
+ */
+describe("JWT signing-key rotation (issue #646)", () => {
+  const OLD_SECRET = "old-signing-key-for-rotation-test";
+  const NEW_SECRET = "new-signing-key-for-rotation-test";
+  const OVERLAP_SECONDS = 60;
+
+  function signWith(secret: string, expiresInSeconds: number): string {
+    return jwt.sign(
+      {
+        stellarAddress: ADMIN,
+        type: "access",
+        iss: "votechain",
+        exp: Math.floor(Date.now() / 1000) + expiresInSeconds,
+      },
+      secret
+    );
+  }
+
+  beforeEach(() => {
+    _clearRefreshStoreForTesting();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2024-01-01T00:00:00Z"));
+    vi.stubEnv("ADMIN_JWT_SECRET", OLD_SECRET);
+    vi.stubEnv("ADMIN_JWT_SECRET_NEXT", NEW_SECRET);
+    vi.stubEnv("ADMIN_JWT_SECRET_OVERLAP_SECONDS", String(OVERLAP_SECONDS));
+    loadConfig();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.stubEnv("REDIS_URL", "redis://localhost:6379");
+    vi.stubEnv("ADMIN_JWT_SECRET", "test-secret");
+    vi.stubEnv("ADMIN_STELLAR_ADDRESS", ADMIN);
+    loadConfig();
+  });
+
+  it("accepts tokens signed by both the old and new key during the overlap window", async () => {
+    const oldToken = signWith(OLD_SECRET, 15 * 60);
+    const newToken = signWith(NEW_SECRET, 15 * 60);
+
+    const oldRes = await request(app)
+      .get("/api/admin/test")
+      .set("Authorization", `Bearer ${oldToken}`);
+    expect(oldRes.status).toBe(200);
+    expect(oldRes.body.ok).toBe(true);
+
+    const newRes = await request(app)
+      .get("/api/admin/test")
+      .set("Authorization", `Bearer ${newToken}`);
+    expect(newRes.status).toBe(200);
+    expect(newRes.body.ok).toBe(true);
+  });
+
+  it("rejects old-key tokens after the overlap window expires while new-key tokens still validate", async () => {
+    const oldToken = signWith(OLD_SECRET, 15 * 60);
+    const newToken = signWith(NEW_SECRET, 15 * 60);
+
+    // Advance past the old key's overlap window (but within the token lifetime).
+    vi.advanceTimersByTime((OVERLAP_SECONDS + 1) * 1000);
+
+    const oldRes = await request(app)
+      .get("/api/admin/test")
+      .set("Authorization", `Bearer ${oldToken}`);
+    expect(oldRes.status).toBe(401);
+    expect(oldRes.body.error.code).toBe("INVALID_TOKEN");
+
+    const newRes = await request(app)
+      .get("/api/admin/test")
+      .set("Authorization", `Bearer ${newToken}`);
+    expect(newRes.status).toBe(200);
+    expect(newRes.body.ok).toBe(true);
+  });
+
+  it("rejects tokens signed by an unknown key", async () => {
+    const rogueToken = signWith("some-other-signing-key", 15 * 60);
+
+    const res = await request(app)
+      .get("/api/admin/test")
+      .set("Authorization", `Bearer ${rogueToken}`);
+    expect(res.status).toBe(401);
+    expect(res.body.error.code).toBe("INVALID_TOKEN");
+  });
+});

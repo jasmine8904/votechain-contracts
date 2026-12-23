@@ -18,9 +18,7 @@ on:
       - '.github/workflows/kani-lifecycle.yml'
   pull_request:
     paths:
-      - 'contracts/governance/src/lifecycle_model.rs'
-      - 'contracts/governance/src/lib.rs'
-      - 'contracts/governance/src/types.rs'
+      - 'contracts/**'
       - '.github/workflows/kani-lifecycle.yml'
   workflow_dispatch:
 
@@ -29,6 +27,10 @@ env:
   # Per-harness wall-clock budget (seconds). Harnesses here are small and
   # loop-free except for the transition-table scan, so 10 minutes is generous.
   HARNESS_TIMEOUT_SECONDS: '600'
+  # Per-harness wall-clock budget (seconds) for the `kani_proofs.rs` harnesses.
+  # These proofs are larger (symbolic arithmetic / bounded loops), so allow a
+  # generous 20 minutes each.
+  PROOFS_TIMEOUT_SECONDS: '1200'
 
 jobs:
   lifecycle-state-machine:
@@ -74,9 +76,63 @@ jobs:
           )
           for harness in "${harnesses[@]}"; do
             echo "::group::kani --harness ${harness}"
+            set +e
             timeout "${HARNESS_TIMEOUT_SECONDS}" \
               cargo kani -p votechain-governance --harness "${harness}"
+            rc=$?
+            set -e
             echo "::endgroup::"
+            if [ "${rc}" -eq 124 ]; then
+              echo "::error title=Kani proof timeout::Harness '${harness}' exceeded the ${HARNESS_TIMEOUT_SECONDS}s timeout"
+              exit 1
+            elif [ "${rc}" -ne 0 ]; then
+              echo "::error title=Kani proof failed::Harness '${harness}' failed with exit code ${rc}"
+              exit "${rc}"
+            fi
+          done
+
+      - name: Model-check the kani_proofs.rs harnesses
+        run: |
+          set -euo pipefail
+          # Discover every `#[kani::proof]` harness in kani_proofs.rs so new
+          # proofs are picked up automatically and a missing/renamed harness
+          # cannot be silently skipped.
+          proofs_file="contracts/governance/src/kani_proofs.rs"
+          if [ ! -f "${proofs_file}" ]; then
+            echo "::error title=Kani proofs missing::Expected harness file '${proofs_file}' was not found"
+            exit 1
+          fi
+          mapfile -t harnesses < <(
+            awk '
+              /#\[kani::proof\]/ { pending = 1; next }
+              pending && /fn[[:space:]]+[A-Za-z0-9_]+/ {
+                match($0, /fn[[:space:]]+[A-Za-z0-9_]+/)
+                name = substr($0, RSTART + 3, RLENGTH - 3)
+                gsub(/[[:space:]]/, "", name)
+                print name
+                pending = 0
+              }
+            ' "${proofs_file}"
+          )
+          if [ "${#harnesses[@]}" -eq 0 ]; then
+            echo "::error title=Kani proofs missing::No #[kani::proof] harnesses found in '${proofs_file}'"
+            exit 1
+          fi
+          for harness in "${harnesses[@]}"; do
+            echo "::group::kani --harness ${harness}"
+            set +e
+            timeout "${PROOFS_TIMEOUT_SECONDS}" \
+              cargo kani -p votechain-governance --harness "${harness}"
+            rc=$?
+            set -e
+            echo "::endgroup::"
+            if [ "${rc}" -eq 124 ]; then
+              echo "::error title=Kani proof timeout::Harness '${harness}' exceeded the ${PROOFS_TIMEOUT_SECONDS}s timeout"
+              exit 1
+            elif [ "${rc}" -ne 0 ]; then
+              echo "::error title=Kani proof failed::Harness '${harness}' failed with exit code ${rc}"
+              exit "${rc}"
+            fi
           done
 
       - name: Publish verification summary
@@ -99,6 +155,12 @@ jobs:
             echo "verify_legal_transition_table_has_no_conflicts"
             echo "verify_all_model_states_are_reachable"
             echo "verify_model_matches_contract_states"
+            echo '```'
+            echo ""
+            echo "### kani_proofs.rs harnesses"
+            echo ""
+            echo '```'
+            echo "contracts/governance/src/kani_proofs.rs (all #[kani::proof] harnesses)"
             echo '```'
             echo ""
             echo "Result: \`${{ job.status }}\`"

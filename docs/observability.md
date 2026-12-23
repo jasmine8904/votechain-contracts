@@ -285,10 +285,82 @@ by Prometheus via `rule_files`:
   the error budget allowance over both 6h and 30m windows (critical).
 - **SLOLatencyP95Exceeded** — fires when P95 latency exceeds 500ms for 10
   minutes.
+- **IndexerLagHigh** — fires when the indexer lags more than 50 ledgers
+  behind the Stellar ledger tip for 5 minutes (warning). The alert
+  annotation links to the [Indexer lag runbook](#indexer-lag-runbook).
 
 These rules define alert *conditions* only; wiring Alertmanager to a paging
 or chat channel is left to the deploying environment and is not included
 here.
+
+### Indexer lag alert (#586)
+
+If the indexer falls behind the ledger, proposals served by the API are
+stale. The `IndexerLagHigh` rule in
+[`infra/prometheus/alerts.yml`](../infra/prometheus/alerts.yml) evaluates the
+`votechain_indexer_lag_ledgers` gauge, which reports the difference between
+the latest ledger known to the indexer and the current Stellar ledger tip:
+
+```yaml
+- alert: IndexerLagHigh
+  expr: votechain_indexer_lag_ledgers > 50
+  for: 5m
+  labels:
+    severity: warning
+  annotations:
+    summary: "Indexer is lagging behind the ledger"
+    description: "Indexer lag is {{ $value }} ledgers (threshold 50) for more than 5 minutes."
+    runbook_url: "docs/observability.md#indexer-lag-runbook"
+```
+
+- **Threshold:** more than 50 ledgers behind the tip.
+- **Sustained window:** 5 minutes (`for: 5m`) — short spikes during normal
+  catch-up do not page.
+- **Metric:** `votechain_indexer_lag_ledgers` (gauge, no labels).
+
+#### Indexer lag runbook
+
+1. **Confirm the alert is real.** Check the gauge directly in Prometheus:
+   `votechain_indexer_lag_ledgers`, or query the indexer's `/metrics`
+   endpoint. A steadily growing value indicates the indexer is not keeping
+   up; a value that oscillates around the threshold is usually transient.
+2. **Check indexer health.** Inspect the indexer container logs
+   (`docker compose logs indexer` locally, or the pod logs in Kubernetes)
+   for crashes, restart loops, or repeated RPC/DB errors.
+3. **Check dependencies.** Verify PostgreSQL is reachable and not saturated
+   (connection pool exhaustion, long-running locks) and that the Stellar RPC
+   endpoint is responding within its timeout. A degraded RPC endpoint is the
+   most common cause of lag.
+4. **Check for a ledger backlog.** If the indexer was down and is catching
+   up, confirm the lag is decreasing over time. If it is flat or growing,
+   the indexer's ingestion loop is stalled.
+5. **Remediate.** Restart the indexer if it is wedged
+   (`docker compose restart indexer` locally, or delete the pod in
+   Kubernetes). If lag persists, scale the indexer or reduce its batch size
+   so each ledger is processed faster, and escalate to the indexer owner.
+6. **Verify recovery.** Confirm `votechain_indexer_lag_ledgers` drops below
+   the threshold and the alert resolves in Prometheus.
+
+#### Triggering the alert with a test metric
+
+To validate the alert end-to-end without waiting for real lag, push a test
+value to the Prometheus Pushgateway (or temporarily set the gauge in a dev
+environment) above the threshold and keep it there for the 5-minute window:
+
+```bash
+cat <<'EOF' | curl --data-binary @- http://localhost:9091/metrics/job/indexer-lag-test
+# TYPE votechain_indexer_lag_ledgers gauge
+votechain_indexer_lag_ledgers 100
+EOF
+```
+
+Within 5 minutes `IndexerLagHigh` should transition to firing in the
+Prometheus UI (http://localhost:9090/alerts). Remove the test metric
+afterwards to let the alert resolve:
+
+```bash
+curl -X DELETE http://localhost:9091/metrics/job/indexer-lag-test
+```
 
 ## Known gaps
 

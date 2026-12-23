@@ -18,13 +18,16 @@
  * Attributes:
  *   api-url      Base URL of the VoteChain API  (required)
  *   theme        "light" | "dark"               (default: "light")
+ *   locale       BCP 47 language tag, e.g. "en" | "es" (default: "en")
+ *   accent       CSS color for the widget accent (default: "#4c51bf")
  *   limit        Max proposals to show           (default: 5)
  *   filter-state Proposal state to filter by     (default: "active")
  *                Pass "" to show all states.
  *
  * Usage:
  *   <script src="votechain-widget.js"></script>
- *   <votechain-proposals api-url="https://api.votechain.dev" theme="dark" limit="3"></votechain-proposals>
+ *   <votechain-proposals api-url="https://api.votechain.dev" theme="dark" locale="es"
+ *     accent="#e53e3e" limit="3"></votechain-proposals>
  */
 
 interface Proposal {
@@ -37,11 +40,61 @@ interface Proposal {
   voting_ends_at?: string;
 }
 
+const DEFAULT_ACCENT = "#4c51bf";
+const DEFAULT_LOCALE = "en";
+
+interface WidgetStrings {
+  header: string;
+  loading: string;
+  empty: string;
+  error: string;
+  errorNoApi: string;
+  footerPrefix: string;
+  ends: string;
+  states: Record<string, string>;
+}
+
+const STRINGS: Record<string, WidgetStrings> = {
+  en: {
+    header: "Governance Proposals",
+    loading: "Loading proposals…",
+    empty: "No proposals found.",
+    error: "Failed to load proposals.",
+    errorNoApi: "Set the <code>api-url</code> attribute.",
+    footerPrefix: "Powered by",
+    ends: "Ends",
+    states: {
+      active: "active",
+      passed: "passed",
+      rejected: "rejected",
+      executed: "executed",
+      cancelled: "cancelled",
+    },
+  },
+  es: {
+    header: "Propuestas de Gobernanza",
+    loading: "Cargando propuestas…",
+    empty: "No se encontraron propuestas.",
+    error: "No se pudieron cargar las propuestas.",
+    errorNoApi: "Establece el atributo <code>api-url</code>.",
+    footerPrefix: "Con la tecnología de",
+    ends: "Finaliza",
+    states: {
+      active: "activa",
+      passed: "aprobada",
+      rejected: "rechazada",
+      executed: "ejecutada",
+      cancelled: "cancelada",
+    },
+  },
+};
+
 const STYLES = `
 :host {
   display: block;
   font-family: system-ui, sans-serif;
   box-sizing: border-box;
+  --vc-accent: ${DEFAULT_ACCENT};
 }
 .vc-widget {
   border: 1px solid var(--vc-border, #e2e8f0);
@@ -67,9 +120,11 @@ const STYLES = `
   display: flex;
   align-items: center;
   gap: 8px;
+  color: var(--vc-accent);
 }
 .vc-header svg {
   flex-shrink: 0;
+  color: var(--vc-accent);
 }
 .vc-list {
   list-style: none;
@@ -119,6 +174,9 @@ const STYLES = `
 .dark .vc-badge.rejected { background: #742a2a; color: #fed7d7; }
 .dark .vc-badge.executed { background: #44337a; color: #e9d8fd; }
 .dark .vc-badge.cancelled{ background: #744210; color: #fefcbf; }
+.vc-footer a {
+  color: var(--vc-accent);
+}
 .vc-votes {
   display: flex;
   gap: 6px;
@@ -152,9 +210,10 @@ const STYLES = `
 class VotechainProposals extends HTMLElement {
   private shadow: ShadowRoot;
   private _abortController: AbortController | null = null;
+  private _lastProposals: Proposal[] | null = null;
 
   static get observedAttributes() {
-    return ["api-url", "theme", "limit", "filter-state"];
+    return ["api-url", "theme", "locale", "accent", "limit", "filter-state"];
   }
 
   constructor() {
@@ -163,6 +222,7 @@ class VotechainProposals extends HTMLElement {
   }
 
   connectedCallback() {
+    this._applyAccent();
     this._render();
     this._fetchProposals();
   }
@@ -171,12 +231,23 @@ class VotechainProposals extends HTMLElement {
     this._abortController?.abort();
   }
 
-  attributeChangedCallback() {
-    if (this.isConnected) {
-      this._abortController?.abort();
-      this._render();
-      this._fetchProposals();
+  attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null) {
+    if (oldValue === newValue || !this.isConnected) return;
+
+    if (name === "accent") {
+      this._applyAccent();
+      return;
     }
+
+    if (name === "theme" || name === "locale") {
+      // Presentation-only change: re-render in place without refetching.
+      this._renderCurrent();
+      return;
+    }
+
+    this._abortController?.abort();
+    this._render();
+    this._fetchProposals();
   }
 
   private get _apiUrl(): string {
@@ -185,6 +256,23 @@ class VotechainProposals extends HTMLElement {
 
   private get _theme(): "light" | "dark" {
     return this.getAttribute("theme") === "dark" ? "dark" : "light";
+  }
+
+  private get _locale(): string {
+    const raw = (this.getAttribute("locale") ?? "").trim().toLowerCase();
+    if (!raw) return DEFAULT_LOCALE;
+    if (STRINGS[raw]) return raw;
+    const base = raw.split("-")[0];
+    return STRINGS[base] ? base : DEFAULT_LOCALE;
+  }
+
+  private get _strings(): WidgetStrings {
+    return STRINGS[this._locale] ?? STRINGS[DEFAULT_LOCALE];
+  }
+
+  private get _accent(): string {
+    const raw = (this.getAttribute("accent") ?? "").trim();
+    return raw || DEFAULT_ACCENT;
   }
 
   private get _limit(): number {
@@ -197,11 +285,25 @@ class VotechainProposals extends HTMLElement {
     return v === null ? "active" : v;
   }
 
-  private _render(content = '<p class="vc-loading" role="status">Loading proposals…</p>') {
+  private _applyAccent() {
+    this.style.setProperty("--vc-accent", this._accent);
+  }
+
+  private _renderCurrent() {
+    if (this._lastProposals) {
+      this._renderProposals(this._lastProposals);
+    } else {
+      this._render();
+    }
+  }
+
+  private _render(content?: string) {
+    const t = this._strings;
     const dark = this._theme === "dark" ? "dark" : "";
+    const body = content ?? `<p class="vc-loading" role="status">${t.loading}</p>`;
     this.shadow.innerHTML = `
       <style>${STYLES}</style>
-      <div class="vc-widget ${dark}" part="widget">
+      <div class="vc-widget ${dark}" part="widget" lang="${this._escape(this._locale)}">
         <div class="vc-header" part="header">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
                stroke="currentColor" stroke-width="2" stroke-linecap="round"
@@ -211,11 +313,11 @@ class VotechainProposals extends HTMLElement {
             <path d="M23 21v-2a4 4 0 0 0-3-3.87"/>
             <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
           </svg>
-          Governance Proposals
+          ${this._escape(t.header)}
         </div>
-        ${content}
+        ${body}
         <div class="vc-footer" part="footer">
-          Powered by <a href="https://github.com/veracindarella/votechain-contracts"
+          ${this._escape(t.footerPrefix)} <a href="https://github.com/veracindarella/votechain-contracts"
             target="_blank" rel="noopener noreferrer">VoteChain</a>
         </div>
       </div>
@@ -225,7 +327,8 @@ class VotechainProposals extends HTMLElement {
   private async _fetchProposals() {
     const apiUrl = this._apiUrl;
     if (!apiUrl) {
-      this._render('<p class="vc-error" role="alert">Set the <code>api-url</code> attribute.</p>');
+      this._lastProposals = null;
+      this._render(`<p class="vc-error" role="alert">${this._strings.errorNoApi}</p>`);
       return;
     }
 
@@ -253,16 +356,19 @@ class VotechainProposals extends HTMLElement {
         ? data.proposals
         : [];
 
+      this._lastProposals = proposals;
       this._renderProposals(proposals);
     } catch (err: unknown) {
       if (err instanceof Error && err.name === "AbortError") return;
-      this._render('<p class="vc-error" role="alert">Failed to load proposals.</p>');
+      this._lastProposals = null;
+      this._render(`<p class="vc-error" role="alert">${this._strings.error}</p>`);
     }
   }
 
   private _renderProposals(proposals: Proposal[]) {
+    const t = this._strings;
     if (proposals.length === 0) {
-      this._render('<p class="vc-empty">No proposals found.</p>');
+      this._render(`<p class="vc-empty">${this._escape(t.empty)}</p>`);
       return;
     }
 
@@ -273,6 +379,7 @@ class VotechainProposals extends HTMLElement {
         const badgeClass = ["active", "passed", "rejected", "executed", "cancelled"].includes(state)
           ? state
           : "";
+        const stateLabel = t.states[state] ?? p.state ?? "unknown";
 
         const votes =
           p.yes_votes !== undefined
@@ -284,14 +391,14 @@ class VotechainProposals extends HTMLElement {
             : "";
 
         const ends = p.voting_ends_at
-          ? `<span>Ends ${new Date(p.voting_ends_at).toLocaleDateString()}</span>`
+          ? `<span>${this._escape(t.ends)} ${new Date(p.voting_ends_at).toLocaleDateString(this._locale)}</span>`
           : "";
 
         return `
           <li class="vc-item" part="proposal-item">
             <div class="vc-item-title">${this._escape(String(p.title ?? "Untitled"))}</div>
             <div class="vc-meta">
-              <span class="vc-badge ${badgeClass}">${this._escape(p.state ?? "unknown")}</span>
+              <span class="vc-badge ${badgeClass}">${this._escape(stateLabel)}</span>
               ${votes}
               ${ends}
             </div>
@@ -299,7 +406,7 @@ class VotechainProposals extends HTMLElement {
       })
       .join("");
 
-    this._render(`<ul class="vc-list" aria-label="Governance proposals">${items}</ul>`);
+    this._render(`<ul class="vc-list" aria-label="${this._escape(t.header)}">${items}</ul>`);
   }
 
   private _escape(str: string): string {

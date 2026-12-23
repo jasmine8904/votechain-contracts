@@ -246,13 +246,21 @@ This starts four services, defined in `docker-compose.yml`:
 
 | Service | Purpose | Port |
 |---------|---------|------|
-| `stellar-node` | Local Soroban-enabled Stellar node (`stellar/quickstart`) | `8000` |
+| `stellar-node` | Local Soroban-enabled Stellar node (`stellar/quickstart`, pinned version) | `8000` |
 | `dev` | Rust toolchain container for building/testing contracts | — |
 | `backend` | Node.js API server | `3001` |
 | `redis` | Cache used by the backend | `6379` |
 
 `dev` and `backend` wait on their `depends_on` healthchecks, so `stellar-node` and `redis` will be
 reported healthy before the dependent services start.
+
+> **Pinned quickstart version:** `stellar-node` is pinned to a specific `stellar/quickstart` tag
+> rather than `latest`, so a new quickstart release cannot silently break local development. When
+> you bump the pin, follow the upgrade runbook in [docs/upgrading.md](upgrading.md).
+>
+> **Redis configuration:** the `redis` service runs with an explicit `maxmemory` limit and eviction
+> policy (so a cache restart cannot OOM the host) plus a persistence policy that matches the cache's
+> data-loss tolerance. Both are documented inline in `docker-compose.yml`.
 
 Check that everything came up correctly:
 
@@ -333,8 +341,8 @@ lsof -i :8000
 
 #### Image pull failures
 
-If `docker compose up` fails to pull `stellar/quickstart` or `redis:7-alpine` (registry timeouts,
-rate limits, or DNS issues):
+If `docker compose up` fails to pull the pinned `stellar/quickstart` image or `redis:8-alpine`
+(registry timeouts, rate limits, or DNS issues):
 
 ```bash
 # Retry the pull explicitly with more verbose output
@@ -370,7 +378,8 @@ docker compose up -d
 docker compose down
 ```
 
-Add `-v` to also remove the `cargo-cache` volume if you want a completely clean slate.
+Add `-v` to also remove the `cargo-cache` volume (and the Redis data volume) if you want a
+completely clean slate.
 
 ## Making Your First Contribution
 

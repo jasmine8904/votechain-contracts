@@ -19,7 +19,14 @@ jobs:
           node-version: 20
       - run: npm install
       - run: npm run build
-      - run: npm test
+      - run: npm test -- --coverage
+      - name: Upload backend coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: backend/coverage/lcov.info
+          flags: backend
+          fail_ci_if_error: true
+          token: ${{ secrets.CODECOV_TOKEN }}
 
   pact-contract:
     runs-on: ubuntu-latest

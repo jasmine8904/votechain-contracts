@@ -1,8 +1,8 @@
 # ADR-007: Multi-Signature Admin Support
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-09-24
-**Issue:** [#57](https://github.com/veracindarella/votechain-contracts/issues/57)
+**Issue:** [#57](https://github.com/veracindarella/votechain-contracts/issues/57), [#642](https://github.com/veracindarella/votechain-contracts/issues/642)
 
 ---
 
@@ -50,7 +50,7 @@ Because Soroban transactions are atomic and there is no native multi-sig in the 
 2. **Approve action** — each remaining co-signer calls `approve_multisig_action(env, signer, action_id)` to add their signature.
 3. **Execute action** — once the approval count reaches `threshold`, any co-signer can call `execute_multisig_action(env, signer, action_id)` to run the action.
 
-Pending actions expire after a configurable TTL (default: 7 days) to prevent stale actions from being executed after circumstances change.
+Pending actions expire after a configurable TTL (default: 7 days) to prevent stale actions from being executed after circumstances change. The TTL is stored in instance storage as `MultisigActionTtl` (in seconds) and is set at `initialize_multisig` time; it must be greater than zero. Expired pending actions are treated as non-existent: `approve_multisig_action` and `execute_multisig_action` return `ContractError::MultisigActionExpired` (or `ContractError::MultisigActionNotFound` if the temporary entry has already been evicted by the ledger TTL). Because pending actions live in temporary storage, no manual cleanup is required.
 
 ### Actions covered by multi-sig
 
@@ -77,7 +77,7 @@ Temporary storage is used for pending actions so they expire naturally with the 
 
 - Existing `initialize(...)` remains unchanged.
 - Single-admin operations (execute, cancel, etc.) remain unchanged when the contract was initialised with `initialize`.
-- When initialised with `initialize_multisig`, single-admin functions return `ContractError::MultisigRequired` instead of executing directly.
+- When initialised with `initialize_multisig`, single-admin functions return `ContractError::MultisigRequired` instead of executing directly. This applies to every privileged entry point (`execute_proposal`, `cancel_proposal`, `pause`, `unpause`, `update_quorum`, `transfer_admin`); there is no code path that lets a single key perform these actions once multisig is enabled.
 
 ---
 
@@ -115,6 +115,22 @@ Add a delay before admin actions take effect, giving stakeholders time to react.
 ## Implementation Notes
 
 - Pending action IDs are derived by hashing `(action_type, payload, proposer, timestamp)` to ensure uniqueness.
-- The threshold must satisfy `1 <= threshold <= len(admins)` at initialization.
-- `Vec<Address>` must have `1 <= len <= 10` (practical limit for Soroban storage efficiency).
+- The threshold must satisfy `1 <= threshold <= len(admins)` at initialization; otherwise `initialize_multisig` returns `ContractError::InvalidThreshold`.
+- `Vec<Address>` must have `1 <= len <= 10` (practical limit for Soroban storage efficiency); otherwise `initialize_multisig` returns `ContractError::InvalidAdminCount`. Duplicate admin addresses are rejected with `ContractError::DuplicateAdmin`.
 - All co-signers must `require_auth()` when proposing/approving to prevent replay attacks.
+- A signer may not approve the same pending action twice; a repeat approval returns `ContractError::AlreadyApproved` and does not increment the approval count.
+- `execute_multisig_action` requires `approvals.len() >= threshold`; if fewer approvals are present it returns `ContractError::InsufficientApprovals` and the action remains pending.
+- The proposer's signature counts as the first approval, so a threshold of M requires M distinct co-signers in total (the proposer plus M-1 approvers).
+
+### Required test coverage
+
+The test suite must include, at minimum:
+
+1. **Threshold acceptance** — an action proposed and approved by exactly `threshold` distinct co-signers executes successfully and produces the expected state change.
+2. **Threshold rejection** — an action with `threshold - 1` approvals fails with `ContractError::InsufficientApprovals` and leaves state unchanged.
+3. **Single-key bypass prevention** — with multisig enabled, each single-admin entry point (`execute_proposal`, `cancel_proposal`, `pause`, `unpause`, `update_quorum`, `transfer_admin`) returns `ContractError::MultisigRequired` when called by a single co-signer, even if that co-signer is the proposer.
+4. **Duplicate approval** — the same co-signer approving twice returns `ContractError::AlreadyApproved` and does not reach threshold.
+5. **Non-signer rejection** — an address not in `MultisigAdmins` cannot propose, approve, or execute.
+6. **Initialization validation** — `threshold == 0`, `threshold > len(admins)`, `len(admins) == 0`, `len(admins) > 10`, and duplicate admins are each rejected with the corresponding error.
+7. **Expiry** — an action whose TTL has elapsed cannot be approved or executed.
+8. **Backwards compatibility** — a contract initialised with `initialize` continues to allow single-admin operations unchanged.

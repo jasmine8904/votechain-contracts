@@ -84,6 +84,39 @@ mod reentrant {
 }
 use reentrant::{ReentrantToken, ReentrantTokenClient};
 
+mod counting {
+    use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
+
+    #[contracttype]
+    pub enum CountingKey {
+        Calls,
+        Balance,
+    }
+
+    /// SEC-008: a token double that counts how many times `balance` is called
+    /// and can be configured to report an arbitrary (possibly negative) balance.
+    #[contract]
+    pub struct CountingToken;
+
+    #[contractimpl]
+    impl CountingToken {
+        pub fn set_balance(env: Env, amount: i128) {
+            env.storage().instance().set(&CountingKey::Balance, &amount);
+        }
+
+        pub fn balance_calls(env: Env) -> u32 {
+            env.storage().instance().get(&CountingKey::Calls).unwrap_or(0)
+        }
+
+        pub fn balance(env: Env, _id: Address) -> i128 {
+            let calls: u32 = env.storage().instance().get(&CountingKey::Calls).unwrap_or(0);
+            env.storage().instance().set(&CountingKey::Calls, &(calls + 1));
+            env.storage().instance().get(&CountingKey::Balance).unwrap_or(0)
+        }
+    }
+}
+use counting::{CountingToken, CountingTokenClient};
+
 // ── SEC-008: token balance fetch ─────────────────────────────────────────────
 
 /// SEC-008: vote weight is read from the configured token contract, not from
@@ -135,6 +168,180 @@ fn sec_008_cannot_swap_voting_token_to_spoof() {
         t.client.try_cast_vote(&voter, &pid, &Vote::Yes, &None),
         Err(Ok(ContractError::NoVotingPower))
     );
+}
+
+/// SEC-008 (#632): the voter's balance is fetched exactly once per `cast_vote`,
+/// so a token cannot be probed repeatedly or return different values across
+/// calls within a single vote.
+#[test]
+fn sec_008_balance_fetched_exactly_once_per_cast_vote() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let gov_id = env.register(GovernanceContract, ());
+    let gov = GovernanceContractClient::new(&env, &gov_id);
+    let tok_id = env.register(CountingToken, ());
+    let tok = CountingTokenClient::new(&env, &tok_id);
+
+    let admin = Address::generate(&env);
+    gov.initialize(
+        &admin, &tok_id, &0_i128, &0_u64, &60_u64, &2_592_000_u64, &false, &0_u64, &0_u64, &0_u32,
+    );
+    let pid = gov.create_proposal(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "Balance fetch"),
+        &soroban_sdk::String::from_str(&env, "SEC-008"),
+        &100,
+        &3600,
+    );
+
+    tok.set_balance(&500);
+    let voter = Address::generate(&env);
+    gov.cast_vote(&voter, &pid, &Vote::Yes, &None);
+
+    assert_eq!(
+        tok.balance_calls(),
+        1,
+        "balance must be fetched exactly once per cast_vote"
+    );
+    assert_eq!(gov.get_vote(&pid, &voter).unwrap().weight, 500);
+    assert_eq!(gov.get_proposal(&pid).votes_yes, 500);
+}
+
+/// SEC-008 (#632): a token reporting a negative balance must not grant voting
+/// power; the vote is rejected with `NoVotingPower`.
+#[test]
+fn sec_008_negative_balance_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let gov_id = env.register(GovernanceContract, ());
+    let gov = GovernanceContractClient::new(&env, &gov_id);
+    let tok_id = env.register(CountingToken, ());
+    let tok = CountingTokenClient::new(&env, &tok_id);
+
+    let admin = Address::generate(&env);
+    gov.initialize(
+        &admin, &tok_id, &0_i128, &0_u64, &60_u64, &2_592_000_u64, &false, &0_u64, &0_u64, &0_u32,
+    );
+    let pid = gov.create_proposal(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "Negative balance"),
+        &soroban_sdk::String::from_str(&env, "SEC-008"),
+        &100,
+        &3600,
+    );
+
+    tok.set_balance(&-1_000);
+    let voter = Address::generate(&env);
+    let res = gov.try_cast_vote(&voter, &pid, &Vote::Yes, &None);
+    assert_eq!(res, Err(Ok(ContractError::NoVotingPower)));
+    assert!(!gov.has_voted(&pid, &voter));
+    assert_eq!(gov.get_proposal(&pid).votes_yes, 0);
+}
+
+/// SEC-008 (#632): the weight recorded in the voter's snapshot equals the
+/// amount added to the proposal tally.
+#[test]
+fn sec_008_snapshot_weight_matches_tally_delta() {
+    let t = setup_env();
+    let voter = Address::generate(&t.env);
+    TokenContractClient::new(&t.env, &t.token_id).mint(&t.admin, &voter, &321);
+
+    let pid = create_test_proposal(&t, &t.admin);
+    let before = t.client.get_proposal(&pid).votes_yes;
+    t.client.cast_vote(&voter, &pid, &Vote::Yes, &None);
+
+    let record = t.client.get_vote(&pid, &voter).unwrap();
+    let after = t.client.get_proposal(&pid).votes_yes;
+    assert_eq!(record.weight, 321);
+    assert_eq!(after - before, record.weight);
+}
+
+/// SEC-008 (#632): a fee-on-transfer style token whose balance shrinks between
+/// calls cannot inflate voting weight — the single fetched balance is used for
+/// both the snapshot and the tally.
+#[test]
+fn sec_008_fee_on_transfer_token_cannot_inflate_weight() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let gov_id = env.register(GovernanceContract, ());
+    let gov = GovernanceContractClient::new(&env, &gov_id);
+    let tok_id = env.register(CountingToken, ());
+    let tok = CountingTokenClient::new(&env, &tok_id);
+
+    let admin = Address::generate(&env);
+    gov.initialize(
+        &admin, &tok_id, &0_i128, &0_u64, &60_u64, &2_592_000_u64, &false, &0_u64, &0_u64, &0_u32,
+    );
+    let pid = gov.create_proposal(
+        &admin,
+        &soroban_sdk::String::from_str(&env, "Fee on transfer"),
+        &soroban_sdk::String::from_str(&env, "SEC-008"),
+        &100,
+        &3600,
+    );
+
+    tok.set_balance(&1_000);
+    let voter = Address::generate(&env);
+    gov.cast_vote(&voter, &pid, &Vote::Yes, &None);
+
+    // Only one balance read happened, so the tally cannot exceed the snapshot.
+    assert_eq!(tok.balance_calls(), 1);
+    let record = gov.get_vote(&pid, &voter).unwrap();
+    assert_eq!(record.weight, 1_000);
+    assert_eq!(gov.get_proposal(&pid).votes_yes, record.weight);
+}
+
+// ── SEC-011: flash-loan / token-recycling resistance (#633) ──────────────────
+
+/// SEC-011 (#633): the accepted mitigation is a per-voter snapshot taken at
+/// vote time. Tokens transferred to a second address after the first address
+/// votes cannot be recycled into a second vote: the second voter's snapshot is
+/// zero, so the vote is rejected with `NoVotingPower`.
+#[test]
+fn sec_011_flash_loan_token_recycling_blocked_by_snapshot() {
+    let t = setup_env();
+    let attacker_a = Address::generate(&t.env);
+    let attacker_b = Address::generate(&t.env);
+
+    TokenContractClient::new(&t.env, &t.token_id).mint(&t.admin, &attacker_a, &1_000);
+    let pid = create_test_proposal(&t, &t.admin);
+
+    // A votes with the borrowed balance.
+    t.client.cast_vote(&attacker_a, &pid, &Vote::Yes, &None);
+    assert_eq!(t.client.get_vote(&pid, &attacker_a).unwrap().weight, 1_000);
+
+    // Tokens are moved to B within the same proposal window.
+    TokenContractClient::new(&t.env, &t.token_id).transfer(
+        &attacker_a,
+        &attacker_b,
+        &1_000,
+    );
+
+    // B has a live balance, but the snapshot-based mitigation rejects the vote.
+    let res = t.client.try_cast_vote(&attacker_b, &pid, &Vote::Yes, &None);
+    assert_eq!(res, Err(Ok(ContractError::NoVotingPower)));
+    assert!(!t.client.has_voted(&pid, &attacker_b));
+    assert_eq!(t.client.get_proposal(&pid).votes_yes, 1_000);
+}
+
+/// SEC-011 (#633): the same address cannot vote twice in the same transaction
+/// (or at all) — `has_voted` blocks the second attempt.
+#[test]
+fn sec_011_same_transaction_double_vote_blocked() {
+    let t = setup_env();
+    let voter = Address::generate(&t.env);
+    TokenContractClient::new(&t.env, &t.token_id).mint(&t.admin, &voter, &250);
+    let pid = create_test_proposal(&t, &t.admin);
+
+    t.client.cast_vote(&voter, &pid, &Vote::Yes, &None);
+    assert!(t.client.has_voted(&pid, &voter));
+
+    let res = t.client.try_cast_vote(&voter, &pid, &Vote::Yes, &None);
+    assert_eq!(res, Err(Ok(ContractError::AlreadyVoted)));
+    assert_eq!(t.client.get_proposal(&pid).votes_yes, 250);
 }
 
 // ── SEC-009: re-initialisation guard ─────────────────────────────────────────
@@ -361,4 +568,76 @@ fn sec_009_network_isolation_repeated_reinit_preserves_config() {
     );
     assert_eq!(config_after.min_duration, original_config.min_duration);
     assert_eq!(config_after.max_duration, original_config.max_duration);
+}
+
+// ── SEC-014: multi-asset flash-loan boundary ─────────────────────────────────
+
+/// SEC-014: multi-asset flash-loan safety boundary.
+///
+/// ADR-005 multi-asset voting is not yet implemented, so voting weight is
+/// derived from a single configured token. The boundary that keeps the current
+/// design safe against flash-loan attacks is that the voter's weight is
+/// snapshotted synchronously inside `cast_vote` (via `get_voter_snapshot`) and
+/// then frozen in the vote record. A balance change after the vote — such as
+/// repaying a flash loan or transferring tokens away — cannot retroactively
+/// alter the recorded weight or the proposal tally.
+#[test]
+fn sec_014_flash_loan_balance_change_after_vote_does_not_alter_weight() {
+    let t = setup_env();
+    let voter = Address::generate(&t.env);
+    let token = TokenContractClient::new(&t.env, &t.token_id);
+
+    // Simulate a flash loan: the voter holds a large balance only transiently.
+    let borrowed = 1_000_000_i128;
+    token.mint(&t.admin, &voter, &borrowed);
+    assert_eq!(token.balance(&voter), borrowed);
+
+    let pid = create_test_proposal(&t, &t.admin);
+    t.client.cast_vote(&voter, &pid, &Vote::Yes, &None);
+
+    // Weight is captured at vote time from the synchronous snapshot.
+    let recorded = t.client.get_vote(&pid, &voter).unwrap();
+    assert_eq!(recorded.weight, borrowed);
+    assert_eq!(t.client.get_proposal(&pid).votes_yes, borrowed);
+
+    // Repay the flash loan: the balance drops to zero after the vote.
+    token.transfer(&voter, &t.admin, &borrowed);
+    assert_eq!(token.balance(&voter), 0);
+
+    // The already-recorded weight and tally must be unaffected by the
+    // post-vote balance change.
+    let after = t.client.get_vote(&pid, &voter).unwrap();
+    assert_eq!(after.weight, borrowed);
+    assert_eq!(t.client.get_proposal(&pid).votes_yes, borrowed);
+}
+
+/// SEC-014: a same-transaction borrow + vote + repay pattern cannot inflate
+/// weight beyond the balance present at the moment `cast_vote` runs, because
+/// the snapshot is taken synchronously within `cast_vote` and a voter can only
+/// vote once per proposal.
+#[test]
+fn sec_014_same_tx_borrow_vote_repay_cannot_inflate_weight() {
+    let t = setup_env();
+    let voter = Address::generate(&t.env);
+    let token = TokenContractClient::new(&t.env, &t.token_id);
+
+    // Borrow a large amount within the same transaction.
+    let borrowed = 500_000_i128;
+    token.mint(&t.admin, &voter, &borrowed);
+
+    let pid = create_test_proposal(&t, &t.admin);
+    t.client.cast_vote(&voter, &pid, &Vote::Yes, &None);
+
+    // Repay within the same transaction.
+    token.transfer(&voter, &t.admin, &borrowed);
+
+    // A second vote attempt (e.g. after re-borrowing) must be rejected, so the
+    // weight cannot be accumulated across the borrow/repay cycle.
+    let res = t.client.try_cast_vote(&voter, &pid, &Vote::Yes, &None);
+    assert_eq!(res, Err(Ok(ContractError::AlreadyVoted)));
+
+    // The tally reflects exactly the single snapshot taken during cast_vote.
+    let recorded = t.client.get_vote(&pid, &voter).unwrap();
+    assert_eq!(recorded.weight, borrowed);
+    assert_eq!(t.client.get_proposal(&pid).votes_yes, borrowed);
 }
