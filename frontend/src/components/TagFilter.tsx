@@ -13,14 +13,15 @@
 // limitations under the License.
 
 /**
- * TagFilter — accessible tag-based proposal filter bar (issue #102).
+ * TagFilter — accessible tag-based proposal filter bar (issue #102, #691).
  *
  * Renders a row of clickable tag buttons for each predefined taxonomy tag.
- * The active tag is highlighted and its button reports `aria-pressed="true"`.
- * Clicking the active tag again clears the filter (calls `onTagChange(null)`).
+ * Multiple tags may be selected at once; each active tag is highlighted and
+ * its button reports `aria-pressed="true"`. Clicking an active tag removes it
+ * from the selection. A "Clear all" button resets the selection.
  *
  * Usage:
- *   <TagFilter selectedTag={tag} onTagChange={setTag} />
+ *   <TagFilter selectedTags={tags} onTagsChange={setTags} />
  */
 
 import { useTranslation } from "react-i18next";
@@ -45,10 +46,10 @@ export type PredefinedTag = (typeof PREDEFINED_TAGS)[number];
 // ---------------------------------------------------------------------------
 
 export interface TagFilterProps {
-  /** The currently selected tag, or `null` if no tag filter is active. */
-  selectedTag: string | null;
-  /** Callback invoked when the user selects a tag or clears the filter. */
-  onTagChange: (tag: string | null) => void;
+  /** The currently selected tags. An empty array means no tag filter is active. */
+  selectedTags: string[];
+  /** Callback invoked when the user toggles a tag or clears the selection. */
+  onTagsChange: (tags: string[]) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -62,13 +63,22 @@ export interface TagFilterProps {
  * - The button group has `role="group"` and a visible/accessible label via
  *   `aria-label` sourced from i18next so it can be localised.
  * - Each button has `aria-pressed` set to reflect the active state.
+ * - The clear-all button is disabled when no tags are selected.
  */
-export function TagFilter({ selectedTag, onTagChange }: TagFilterProps) {
+export function TagFilter({ selectedTags, onTagsChange }: TagFilterProps) {
   const { t } = useTranslation();
 
   function handleTagClick(tag: string) {
-    // Toggle: clicking the active tag clears the filter.
-    onTagChange(selectedTag === tag ? null : tag);
+    // Toggle: clicking an active tag removes it; otherwise add it.
+    if (selectedTags.includes(tag)) {
+      onTagsChange(selectedTags.filter((selected) => selected !== tag));
+    } else {
+      onTagsChange([...selectedTags, tag]);
+    }
+  }
+
+  function handleClearAll() {
+    onTagsChange([]);
   }
 
   return (
@@ -82,7 +92,7 @@ export function TagFilter({ selectedTag, onTagChange }: TagFilterProps) {
       </span>
 
       {PREDEFINED_TAGS.map((tag) => {
-        const isActive = selectedTag === tag;
+        const isActive = selectedTags.includes(tag);
         return (
           <button
             key={tag}
@@ -95,6 +105,15 @@ export function TagFilter({ selectedTag, onTagChange }: TagFilterProps) {
           </button>
         );
       })}
+
+      <button
+        type="button"
+        onClick={handleClearAll}
+        disabled={selectedTags.length === 0}
+        className="tag-filter__clear"
+      >
+        {t("Clear all")}
+      </button>
     </div>
   );
 }

@@ -460,6 +460,56 @@ async fn list_proposal_events(
     Json(rows)
 }
 
+/// Maximum number of search results returned per query.
+const SEARCH_LIMIT: i64 = 50;
+
+#[derive(Deserialize)]
+struct SearchParams {
+    q: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct SearchResult {
+    id: i64,
+    title: String,
+    description: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Searches proposals by title/description using the `search_vector` GIN
+/// index (migration 003_add_proposal_search.sql). Results are ranked by
+/// recency (`created_at DESC`) and exclude empty or deleted proposals.
+async fn search_proposals(
+    State(pool): State<PgPool>,
+    axum::extract::Query(params): axum::extract::Query<SearchParams>,
+) -> Json<Vec<SearchResult>> {
+    let query = params.q.unwrap_or_default();
+    let query = query.trim();
+    if query.is_empty() {
+        return Json(Vec::new());
+    }
+
+    let limit = params.limit.unwrap_or(SEARCH_LIMIT).clamp(1, SEARCH_LIMIT);
+
+    let rows = sqlx::query_as::<_, SearchResult>(
+        "SELECT id, title, description, created_at
+         FROM proposals
+         WHERE search_vector @@ websearch_to_tsquery('english', $1)
+           AND deleted_at IS NULL
+           AND btrim(title) <> ''
+           AND btrim(description) <> ''
+         ORDER BY created_at DESC
+         LIMIT $2",
+    )
+    .bind(query)
+    .bind(limit)
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default();
+    Json(rows)
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -499,6 +549,7 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/events", get(list_events))
         .route("/events/proposals/{id}", get(list_proposal_events))
+        .route("/proposals/search", get(search_proposals))
         .with_state(pool);
 
     let addr = "0.0.0.0:4000";

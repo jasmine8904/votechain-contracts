@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import type { Proposal, ProposalState } from '../types';
 import QuorumProgressBar from './QuorumProgressBar';
 import { ProposalListSkeleton } from './Skeleton';
 import { sanitizeText } from '../utils/sanitize';
+import { searchProposals } from '../services/api';
 
 const sortOptions = [
   { value: 'newest', label: 'Newest' },
@@ -48,23 +49,75 @@ function normalizeTag(value: string): string | null {
   return /^[a-z0-9-]{1,32}$/.test(normalized) ? normalized : null;
 }
 
+function isSearchableProposal(proposal: Proposal): boolean {
+  if (proposal.deletedAt) return false;
+  const title = (proposal.title ?? '').trim();
+  const description = (proposal.description ?? '').trim();
+  return title !== '' || description !== '';
+}
+
 export default function ProposalList({ proposals, loading = false }: Props) {
   const [searchText, setSearchText] = useState('');
   const [stateFilter, setStateFilter] = useState<StateFilter>('All');
   const [sortKey, setSortKey] = useState<SortKey>('newest');
   const [searchParams, setSearchParams] = useSearchParams();
-  const selectedTags = new Set(
+  const [searchResults, setSearchResults] = useState<Proposal[] | null>(null);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const searchRequestId = useRef(0);
+
+  const selectedTags = useMemo(() => new Set(
     (searchParams.get('tags') ?? '')
       .split(',')
       .map(normalizeTag)
       .filter((tag): tag is string => tag !== null),
-  );
+  ), [searchParams]);
+
   const availableTags = [...new Set(
     proposals.flatMap((proposal) =>
       (proposal.tags ?? []).map(normalizeTag).filter((tag): tag is string => tag !== null),
     ),
   )].sort();
-  const hasActiveFilters = searchText.trim() !== '' || stateFilter !== 'All' || selectedTags.size > 0;
+
+  const trimmedSearch = searchText.trim();
+  const hasActiveFilters = trimmedSearch !== '' || stateFilter !== 'All' || selectedTags.size > 0;
+
+  useEffect(() => {
+    const query = trimmedSearch;
+    if (query === '') {
+      searchRequestId.current += 1;
+      setSearchResults(null);
+      setSearchLoading(false);
+      setSearchError(null);
+      return;
+    }
+
+    const requestId = ++searchRequestId.current;
+    setSearchLoading(true);
+    setSearchError(null);
+
+    const timer = window.setTimeout(() => {
+      searchProposals(query)
+        .then((results) => {
+          if (searchRequestId.current !== requestId) return;
+          const ranked = [...results]
+            .filter(isSearchableProposal)
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+          setSearchResults(ranked);
+        })
+        .catch(() => {
+          if (searchRequestId.current !== requestId) return;
+          setSearchResults(null);
+          setSearchError('Unable to search proposals right now.');
+        })
+        .finally(() => {
+          if (searchRequestId.current !== requestId) return;
+          setSearchLoading(false);
+        });
+    }, 250);
+
+    return () => window.clearTimeout(timer);
+  }, [trimmedSearch]);
 
   function toggleTag(tag: string) {
     const updatedTags = new Set(selectedTags);
@@ -79,12 +132,24 @@ export default function ProposalList({ proposals, loading = false }: Props) {
     });
   }
 
+  function clearAllFilters() {
+    setSearchText('');
+    setStateFilter('All');
+    setSearchParams((current) => {
+      const next = new URLSearchParams(current);
+      next.delete('tags');
+      return next;
+    });
+  }
+
   const filtered = useMemo(() => {
-    const normalizedSearch = searchText.trim().toLowerCase();
-    return proposals
+    const normalizedSearch = trimmedSearch.toLowerCase();
+    const source = searchResults ?? proposals;
+    return source
       .filter((proposal) => {
-        const matchesText = [proposal.title, proposal.description].some((value) =>
-          value.toLowerCase().includes(normalizedSearch)
+        if (searchResults === null && !isSearchableProposal(proposal)) return false;
+        const matchesText = searchResults !== null || [proposal.title, proposal.description].some((value) =>
+          (value ?? '').toLowerCase().includes(normalizedSearch)
         );
         const matchesState = stateFilter === 'All' || proposal.state === stateFilter;
         const proposalTags = (proposal.tags ?? []).map(normalizeTag);
@@ -103,7 +168,7 @@ export default function ProposalList({ proposals, loading = false }: Props) {
         }
         return a.endAt.localeCompare(b.endAt);
       });
-  }, [proposals, searchText, stateFilter, sortKey, searchParams]);
+  }, [proposals, searchResults, trimmedSearch, stateFilter, sortKey, selectedTags]);
 
   if (loading) return <ProposalListSkeleton />;
 
@@ -163,7 +228,22 @@ export default function ProposalList({ proposals, loading = false }: Props) {
               {tag}
             </button>
           ))}
+          {selectedTags.size > 0 && (
+            <button type="button" onClick={clearAllFilters}>
+              Clear all tags
+            </button>
+          )}
         </div>
+      )}
+      {searchError && (
+        <p role="alert" className="proposal-search-error">
+          {searchError}
+        </p>
+      )}
+      {searchLoading && (
+        <p role="status" aria-live="polite">
+          Searching proposals…
+        </p>
       )}
       {filtered.length === 0 ? (
         <div className="proposal-empty-state" role="status" aria-live="polite">
@@ -178,18 +258,7 @@ export default function ProposalList({ proposals, loading = false }: Props) {
               : 'There are no governance proposals to display.'}
           </p>
           {hasActiveFilters && (
-            <button
-              type="button"
-              onClick={() => {
-                setSearchText('');
-                setStateFilter('All');
-                setSearchParams((current) => {
-                  const next = new URLSearchParams(current);
-                  next.delete('tags');
-                  return next;
-                });
-              }}
-            >
+            <button type="button" onClick={clearAllFilters}>
               Clear filters
             </button>
           )}
