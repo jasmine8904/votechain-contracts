@@ -10,6 +10,12 @@
     "test:contract": "vitest run --config vitest.contract.config.ts"
   },
   "dependencies": {
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/auto-instrumentations-node": "^0.55.0",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.57.0",
+    "@opentelemetry/resources": "^1.30.0",
+    "@opentelemetry/sdk-node": "^0.57.0",
+    "@opentelemetry/semantic-conventions": "^1.28.0",
     "@stellar/stellar-sdk": "13.1.0",
     "argon2": "^0.31.2",
     "cors": "^2.8.5",

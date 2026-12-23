@@ -295,3 +295,68 @@ export async function invalidateProposalCache(
     log("error", "redis del error", { error: String(err) });
   }
 }
+
+/**
+ * Test-friendly invalidation helper.
+ *
+ * Clears both the proposal list cache and the specific item cache (when an id
+ * is supplied) and returns the keys that were removed. Idempotent: calling it
+ * repeatedly with the same id is safe and simply reports an empty key list
+ * once the entries are gone. Never throws when Redis is unavailable.
+ */
+export async function invalidateProposalCacheAndReport(
+  id?: string | number
+): Promise<{ invalidated: string[]; redisUp: boolean }> {
+  if (!isRedisReady() || !redis) {
+    return { invalidated: [], redisUp: false };
+  }
+  const keys: string[] = [];
+  for await (const key of redis.scanIterator({ MATCH: "proposals:list*" })) {
+    keys.push(key);
+  }
+  if (id !== undefined) keys.push(KEY.item(id));
+  try {
+    if (keys.length > 0) await redis.del(keys);
+    metrics.invalidations++;
+    log("info", "redis cache invalidated", { keys });
+    return { invalidated: keys, redisUp: true };
+  } catch (err) {
+    log("error", "redis del error", { error: String(err) });
+    return { invalidated: [], redisUp: isRedisReady() };
+  }
+}
+
+/**
+ * Returns the current cache key for a proposal item. Exposed so integration
+ * tests can assert on cache state directly.
+ */
+export function proposalItemCacheKey(id: string | number): string {
+  return KEY.item(id);
+}
+
+/**
+ * Returns true when the given proposal item is currently present in Redis.
+ * Returns false when Redis is unavailable or the key does not exist.
+ */
+export async function isProposalItemCached(
+  id: string | number
+): Promise<boolean> {
+  if (!isRedisReady() || !redis) return false;
+  try {
+    const value = await redis.get(KEY.item(id));
+    return value !== null;
+  } catch (err) {
+    log("error", "redis get error", { error: String(err) });
+    return false;
+  }
+}
+
+/**
+ * Resets the in-memory cache metrics. Intended for tests that need a clean
+ * baseline before asserting on hit/miss/invalidation counts.
+ */
+export function resetCacheMetrics(): void {
+  metrics.hits = 0;
+  metrics.misses = 0;
+  metrics.invalidations = 0;
+}

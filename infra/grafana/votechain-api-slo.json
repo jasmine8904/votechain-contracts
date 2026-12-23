@@ -9,7 +9,94 @@
   "refresh": "30s",
   "tags": ["votechain", "slo", "api"],
   "description": "SLO dashboard for VoteChain API availability (99.9%) and latency (P95 < 500ms). Tracks error budget, burn rate, and availability percentage.",
+  "links": [
+    {
+      "title": "Prometheus Alerts (SLO)",
+      "type": "link",
+      "url": "/alerting/list?search=slo",
+      "targetBlank": true,
+      "keepTime": true,
+      "includeVars": false,
+      "tooltip": "Open the alert list filtered to SLO alert rules"
+    },
+    {
+      "title": "Prometheus Alert Rules (availability)",
+      "type": "link",
+      "url": "/alerting/list?search=slo%3Davailability",
+      "targetBlank": true,
+      "keepTime": true,
+      "includeVars": false,
+      "tooltip": "Alert rules tagged slo=availability"
+    },
+    {
+      "title": "Prometheus Alerts Page",
+      "type": "link",
+      "url": "/alerting/alerts",
+      "targetBlank": true,
+      "keepTime": true,
+      "includeVars": false,
+      "tooltip": "All currently firing alerts"
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "name": "SLO Alert Annotations",
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": false,
+        "iconColor": "red",
+        "type": "dashboard",
+        "builtIn": 1
+      },
+      {
+        "name": "SLOErrorBudgetBurnRate2x",
+        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+        "enable": true,
+        "hide": false,
+        "iconColor": "yellow",
+        "expr": "ALERTS{alertname=\"SLOErrorBudgetBurnRate2x\", alertstate=\"firing\"}",
+        "titleFormat": "SLOErrorBudgetBurnRate2x",
+        "textFormat": "{{alertname}} {{alertstate}}",
+        "step": "60s"
+      },
+      {
+        "name": "SLOErrorBudgetBurnRate5x",
+        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+        "enable": true,
+        "hide": false,
+        "iconColor": "orange",
+        "expr": "ALERTS{alertname=\"SLOErrorBudgetBurnRate5x\", alertstate=\"firing\"}",
+        "titleFormat": "SLOErrorBudgetBurnRate5x",
+        "textFormat": "{{alertname}} {{alertstate}}",
+        "step": "60s"
+      },
+      {
+        "name": "SLOErrorBudgetExhausted",
+        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+        "enable": true,
+        "hide": false,
+        "iconColor": "red",
+        "expr": "ALERTS{alertname=\"SLOErrorBudgetExhausted\", alertstate=\"firing\"}",
+        "titleFormat": "SLOErrorBudgetExhausted",
+        "textFormat": "{{alertname}} {{alertstate}}",
+        "step": "60s"
+      },
+      {
+        "name": "SLOSyntheticHighErrorRateTest",
+        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+        "enable": true,
+        "hide": false,
+        "iconColor": "purple",
+        "expr": "ALERTS{alertname=\"SLOSyntheticHighErrorRateTest\", alertstate=\"firing\"}",
+        "titleFormat": "SLOSyntheticHighErrorRateTest",
+        "textFormat": "{{alertname}} {{alertstate}}",
+        "step": "60s"
+      }
+    ]
+  },
   "panels": [
+=======
     {
       "id": 1,
       "title": "Availability % (5m window)",
@@ -47,9 +134,17 @@
     {
       "id": 2,
       "title": "Error Budget Remaining (%)",
+      "description": "Error budget remaining for the 99.9% availability SLO. Pages via SLOErrorBudgetExhausted when the budget is exhausted and SLOErrorBudgetBurnRate2x / SLOErrorBudgetBurnRate5x on fast burn-down.",
       "type": "gauge",
       "gridPos": { "h": 6, "w": 6, "x": 6, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "links": [
+        {
+          "title": "SLOErrorBudgetExhausted",
+          "url": "/alerting/list?search=SLOErrorBudgetExhausted",
+          "targetBlank": true
+        }
+      ],
       "targets": [
         {
           "expr": "1 - (sum(rate(votechain_http_requests_total{status=~\"5..\"}[30d])) / (0.001 * clamp_min(sum(rate(votechain_http_requests_total[30d])), 1)))",
@@ -77,9 +172,27 @@
     {
       "id": 3,
       "title": "Error Budget Burn Rate (1h vs 5m)",
+      "description": "Burn rate of the 99.9% availability error budget. Alerts: SLOErrorBudgetBurnRate2x (yellow, 2x), SLOErrorBudgetBurnRate5x (red, 5x), SLOErrorBudgetExhausted (budget exhausted).",
       "type": "timeseries",
       "gridPos": { "h": 6, "w": 12, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "links": [
+        {
+          "title": "SLOErrorBudgetBurnRate2x",
+          "url": "/alerting/list?search=SLOErrorBudgetBurnRate2x",
+          "targetBlank": true
+        },
+        {
+          "title": "SLOErrorBudgetBurnRate5x",
+          "url": "/alerting/list?search=SLOErrorBudgetBurnRate5x",
+          "targetBlank": true
+        },
+        {
+          "title": "SLOErrorBudgetExhausted",
+          "url": "/alerting/list?search=SLOErrorBudgetExhausted",
+          "targetBlank": true
+        }
+      ],
       "targets": [
         {
           "expr": "sum(rate(votechain_http_requests_total{status=~\"5..\"}[5m])) / (0.001 * clamp_min(sum(rate(votechain_http_requests_total[5m])), 1))",
@@ -230,9 +343,22 @@
     {
       "id": 7,
       "title": "Error Budget Burn Rate (2x and 5x thresholds)",
+      "description": "Current 1h burn rate against the 2x / 5x / 10x alert thresholds (SLOErrorBudgetBurnRate2x, SLOErrorBudgetBurnRate5x, SLOErrorBudgetExhausted).",
       "type": "stat",
       "gridPos": { "h": 4, "w": 6, "x": 12, "y": 14 },
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "links": [
+        {
+          "title": "SLOErrorBudgetBurnRate2x",
+          "url": "/alerting/list?search=SLOErrorBudgetBurnRate2x",
+          "targetBlank": true
+        },
+        {
+          "title": "SLOErrorBudgetBurnRate5x",
+          "url": "/alerting/list?search=SLOErrorBudgetBurnRate5x",
+          "targetBlank": true
+        }
+      ],
       "targets": [
         {
           "expr": "sum(rate(votechain_http_requests_total{status=~\"5..\"}[1h])) / (0.001 * clamp_min(sum(rate(votechain_http_requests_total[1h])), 1))",
@@ -365,6 +491,60 @@
         },
         "overrides": []
       }
+    },
+    {
+      "id": 11,
+      "title": "SLO Alert Status",
+      "description": "Live firing state of the SLO alert rules, including the synthetic high-error-rate test alert (SLOSyntheticHighErrorRateTest).",
+      "type": "table",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 34 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "ALERTS{alertname=~\"SLOErrorBudgetBurnRate2x|SLOErrorBudgetBurnRate5x|SLOErrorBudgetExhausted|SLOSyntheticHighErrorRateTest\"}",
+          "legendFormat": "{{alertname}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "pending", "color": "yellow" },
+                "1": { "text": "firing", "color": "red" }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0 },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true
+      },
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {}
+        }
+      ],
+      "links": [
+        {
+          "title": "Open SLO alerts",
+          "url": "/alerting/list?search=slo",
+          "targetBlank": true
+        }
+      ]
     }
   ],
   "templating": {
