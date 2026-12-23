@@ -7,7 +7,8 @@
     "build": "tsc",
     "start": "node dist/app.js",
     "test": "vitest run",
-    "test:contract": "vitest run --config vitest.contract.config.ts"
+    "test:contract": "vitest run --config vitest.contract.config.ts",
+    "test:mutation": "stryker run"
   },
   "dependencies": {
     "@opentelemetry/api": "^1.9.0",
@@ -28,6 +29,8 @@
   },
   "devDependencies": {
     "@pact-foundation/pact": "^13.1.4",
+    "@stryker-mutator/core": "^8.7.1",
+    "@stryker-mutator/vitest-runner": "^8.7.1",
     "@types/cors": "^2.8.17",
     "@types/express": "5.0.6",
     "@types/jsonwebtoken": "9.0.7",

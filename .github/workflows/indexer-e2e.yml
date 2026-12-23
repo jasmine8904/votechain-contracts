@@ -32,6 +32,14 @@ on:
       - 'indexer/**'
       - 'contracts/**'
       - 'tests/indexer_e2e/**'
+      - 'tests/load/indexer-ingestion.js'
+      - '.github/workflows/indexer-e2e.yml'
+  workflow_dispatch:
+    inputs:
+      event_rate:
+        description: 'Target events/sec for the ingestion load test'
+        required: false
+        default: '500'
   schedule:
     # Nightly at 02:00 UTC
     - cron: '0 2 * * *'
@@ -61,3 +69,109 @@ jobs:
 
       - name: Run indexer E2E tests
         run: bash tests/indexer_e2e/e2e_test.sh
+
+  indexer-ingestion-load:
+    name: Indexer Ingestion Load Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Non-blocking on PRs, but regressions are still reported via the summary/artifact.
+    continue-on-error: ${{ github.event_name == 'pull_request' }}
+    env:
+      EVENT_RATE: ${{ github.event.inputs.event_rate || '500' }}
+      THROUGHPUT_MIN_EPS: '400'
+      LAG_MAX_SECONDS: '5'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-load-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-load-
+            ${{ runner.os }}-cargo-
+
+      - name: Install k6
+        run: |
+          sudo gpg -k
+          sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg \
+            --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" \
+            | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install -y k6
+
+      - name: Build indexer
+        run: cargo build --release -p indexer
+
+      - name: Start indexer with seeded database
+        run: |
+          mkdir -p load-artifacts
+          # Seed the database used by the indexer before starting it.
+          if [ -x tests/load/seed_indexer_db.sh ]; then
+            bash tests/load/seed_indexer_db.sh
+          fi
+          nohup ./target/release/indexer > load-artifacts/indexer.log 2>&1 &
+          echo $! > load-artifacts/indexer.pid
+          # Wait for the indexer health endpoint to become ready.
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8080/health > /dev/null; then
+              echo "Indexer is ready"
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://localhost:8080/health > /dev/null || { echo "Indexer failed to start"; cat load-artifacts/indexer.log; exit 1; }
+
+      - name: Run indexer ingestion load test
+        id: load
+        run: |
+          set +e
+          k6 run \
+            --env EVENT_RATE="${EVENT_RATE}" \
+            --env THROUGHPUT_MIN_EPS="${THROUGHPUT_MIN_EPS}" \
+            --env LAG_MAX_SECONDS="${LAG_MAX_SECONDS}" \
+            --summary-export=load-artifacts/k6-summary.json \
+            tests/load/indexer-ingestion.js
+          status=$?
+          echo "k6_status=${status}" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Compare against baseline and report regressions
+        run: |
+          python3 tests/load/compare_indexer_baseline.py \
+            --summary load-artifacts/k6-summary.json \
+            --baseline tests/load/indexer-ingestion-baseline.json \
+            --throughput-min "${THROUGHPUT_MIN_EPS}" \
+            --lag-max "${LAG_MAX_SECONDS}" \
+            --report load-artifacts/regression-report.md \
+            --github-summary
+
+      - name: Stop indexer
+        if: always()
+        run: |
+          if [ -f load-artifacts/indexer.pid ]; then
+            kill "$(cat load-artifacts/indexer.pid)" || true
+          fi
+
+      - name: Upload load test artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.0
+        with:
+          name: indexer-ingestion-load-${{ github.run_id }}
+          path: |
+            load-artifacts/k6-summary.json
+            load-artifacts/regression-report.md
+            load-artifacts/indexer.log
+          if-no-files-found: warn
+
+      - name: Fail on load test regression
+        if: steps.load.outputs.k6_status != '0'
+        run: |
+          echo "::error::Indexer ingestion load test regressed beyond SLO thresholds (throughput >= ${THROUGHPUT_MIN_EPS} eps, lag <= ${LAG_MAX_SECONDS}s). See the uploaded regression report."
+          exit 1
