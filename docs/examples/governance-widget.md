@@ -167,7 +167,40 @@ The one unsupported case is embedding or navigating to an API URL as a
 document (for example `<iframe src="{api-url}/...">`): `require-corp` applies
 there, but the API only returns JSON, so no document is meant to be embedded.
 
+## Content Security Policy
+
+The widget is a Web Component loaded with a `<script>` tag, not an `<iframe>`,
+so the host page's own Content Security Policy governs it. To embed the widget,
+the host page's CSP must allow:
+
+- the origin that serves `votechain-widget.iife.js` in `script-src`
+- the API origin given in `api-url` in `connect-src` (the widget fetches
+  `GET {api-url}/api/proposals` in CORS mode)
+
+For example, a host page embedding the widget from `https://static.example.org`
+and reading from `https://api.votechain.dev` would use:
+
+```text
+Content-Security-Policy: default-src 'self'; script-src 'self' https://static.example.org; connect-src 'self' https://api.votechain.dev
+```
+
+This is the documented exception to the VoteChain CSP defined in
+[SEC-012](../security/SEC-012-content-security-policy.md): the API's
+`frame-ancestors 'none'` directive and its `Cross-Origin-Opener-Policy` /
+`Cross-Origin-Embedder-Policy` headers do not affect the widget, because the
+widget is not framed and only performs a CORS-mode `fetch` (see
+[Cross-origin isolation headers](#cross-origin-isolation-headers)). The one
+unsupported case remains embedding or navigating to an API URL as a document
+(for example `<iframe src="{api-url}/...">`), which `frame-ancestors 'none'`
+and `require-corp` block by design.
+
+The exception is covered by an automated test in the backend security header
+suite (`backend/src/middleware/securityHeaders.test.ts`), which asserts the
+SEC-012 CSP directives and the `frame-ancestors 'none'` / COOP / COEP values
+that the widget relies on.
+
 ## Browser compatibility
+=======
 
 The widget relies on Custom Elements v1, Shadow DOM v1, `fetch`,
 `AbortController`, and CSS custom properties. These are conservative minimum

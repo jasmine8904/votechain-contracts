@@ -66,12 +66,36 @@ blocked.
 
 | Location | Purpose |
 |----------|---------|
-| `frontend/deploy/nginx.conf` | **Authoritative** response header, incl. `frame-ancestors` and violation reporting; injects the per-request nonce into `script-src` |
+| `frontend/deploy/nginx.conf` | **Authoritative** response header for the frontend, incl. `frame-ancestors` and violation reporting (`report-uri /csp-report`, `report-to csp-endpoint`); injects the per-request nonce into `script-src` |
+| `backend/src/app.ts` (helmet) | API response header, mirroring the same policy directives and violation reporting (`report-uri /csp-report`, `report-to csp-endpoint`) |
 | Widget host page renderer | Generates the per-request nonce and stamps it on allowlisted inline `<script>` tags |
 | `frontend/index.html` `<meta http-equiv>` | Defence in depth for hosts that cannot set headers (meta CSP cannot use `report-uri`/`frame-ancestors` or a per-request nonce) |
 
+Both the Nginx header and the helmet configuration must stay in sync with the policy block
+above; the automated tests described under **Verification** fail if either drifts.
+
 For mainnet, replace the testnet Horizon/Soroban RPC origins and `API_URL` with the
 production endpoints.
+
+## Widget embed exception
+
+The embeddable widget (`<votechain-proposals>`) is a **Web Component** loaded by the host
+page via a `<script>` tag. It fetches proposal data from the API with a CORS request; it is
+**not** rendered inside an `<iframe>`. Consequently:
+
+- `frame-ancestors 'none'` does not block the widget — it only restricts framing of the
+  frontend document itself.
+- `Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` (COOP/COEP) do not block the
+  widget either, because no cross-origin browsing context is created.
+
+Host pages that embed the widget must relax their own CSP to allow:
+
+- the widget script origin in `script-src` (e.g. the frontend origin serving the widget
+  bundle), and
+- the API origin in `connect-src` (so the widget's CORS fetch succeeds).
+
+No exception is required in the frontend or API CSP itself; the widget's own requests are
+same-origin or explicitly listed in `connect-src`.
 
 ## Changes required for compliance
 
@@ -101,3 +125,18 @@ attempted injection.
 4. Inject a test payload (e.g. `<img src=x onerror=alert(1)>`) into a proposal description on a
    local network — it must be blocked and a report sent to `/csp-report`.
 5. Validate the header with https://csp-evaluator.withgoogle.com/ — no high-severity findings.
+
+### Verification
+
+Automated tests assert the deployed configuration matches this policy:
+
+- **Header assertions** — tests parse `frontend/deploy/nginx.conf` and the helmet options in
+  `backend/src/app.ts` and check that every directive in the policy block above is present,
+  that `'unsafe-inline'` and `'unsafe-eval'` are absent, and that `frame-ancestors 'none'`,
+  `object-src 'none'`, `base-uri 'self'` and `form-action 'self'` are set.
+- **Reporting wiring** — tests assert that both configurations include
+  `report-uri /csp-report` and `report-to csp-endpoint`, and that `/csp-report` is proxied to
+  the backend endpoint that accepts violation reports.
+- **Widget embed** — tests assert the widget is loaded as a script (not an iframe) and that
+  the documented host-page CSP requirements (`script-src` for the widget origin,
+  `connect-src` for the API origin) are reflected in the embed documentation and examples.

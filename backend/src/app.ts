@@ -73,7 +73,7 @@ const allowedOrigins = env.allowedOrigins;
 const corsOptions: cors.CorsOptions = {
   origin(origin, callback) {
     // Allow requests with no origin (curl, server-to-server, health checks)
-    if (!origin || config.ALLOWED_ORIGINS.includes(origin)) {
+    if (!origin || allowedOrigins.includes(origin)) {
       callback(null, true);
     } else {
       callback(new Error(`CORS: origin '${origin}' not allowed`));
@@ -98,8 +98,35 @@ app.set("trust proxy", env.trustProxy);
 // helmet()'s defaults don't match our baseline hardening requirements
 // (HSTS max-age, Referrer-Policy), so they're set explicitly here.
 // See docs/security/SEC-012-content-security-policy.md for the CSP policy.
+//
+// SEC-012 CSP: mirrors the Nginx policy so the API responses carry the same
+// directives. `connect-src` additionally allows the configured API origin and
+// the Stellar Horizon / Soroban RPC origins the frontend talks to.
+const cspDirectives: Record<string, string[]> = {
+  defaultSrc: ["'self'"],
+  scriptSrc: ["'self'"],
+  styleSrc: ["'self'"],
+  imgSrc: ["'self'", "data:"],
+  connectSrc: [
+    "'self'",
+    ...(env.publicApiOrigin ? [env.publicApiOrigin] : []),
+    ...env.stellarOrigins,
+  ],
+  objectSrc: ["'none'"],
+  baseUri: ["'self'"],
+  formAction: ["'self'"],
+  frameAncestors: ["'none'"],
+  upgradeInsecureRequests: [],
+  reportUri: ["/csp-report"],
+  reportTo: ["csp-endpoint"],
+};
+
 app.use(
   helmet({
+    contentSecurityPolicy: {
+      useDefaults: false,
+      directives: cspDirectives,
+    },
     hsts: {
       maxAge: 31536000, // 1 year, in seconds
       includeSubDomains: true,
@@ -109,6 +136,12 @@ app.use(
     referrerPolicy: { policy: "strict-origin-when-cross-origin" },
   })
 );
+
+// Reporting API endpoint for CSP violation reports (SEC-012).
+app.use((_req, res, next) => {
+  res.setHeader("Reporting-Endpoints", 'csp-endpoint="/csp-report"');
+  next();
+});
 
 // Cross-origin isolation (COOP/COEP) and Permissions-Policy — additive
 // hardening on top of the baseline helmet headers above. See
@@ -124,6 +157,7 @@ app.use(metricsMiddleware);
 // CSP violation reports forwarded by Nginx (SEC-012) — mounted before auth
 // since the browser-originated report never carries an API key, and before
 // the global JSON parser so the route's smaller body cap applies (#516).
+// Exposes POST /csp-report (the report-uri / Reporting-Endpoints target).
 app.use("/", cspReportRoutes);
 
 app.use(jsonBodyParser());
@@ -255,8 +289,8 @@ function registerGracefulShutdown(server: http.Server): void {
 connectRedis(env.redisUrl).then(() => {
   const server = http.createServer(app);
   registerGracefulShutdown(server);
-  server.listen(config.PORT, () =>
-    console.log(`[server] listening on :${config.PORT}`)
+  server.listen(env.port, () =>
+    console.log(`[server] listening on :${env.port}`)
   );
   startBucketRefresh();
 });

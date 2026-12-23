@@ -2,6 +2,20 @@
 
 This document lists known limitations and accepted risks in VoteChain v0.1.1, prepared for external auditors. Issues listed here are acknowledged by the maintainers and do not need to be re-reported unless a new attack vector is identified.
 
+## Disclosure and embargo
+
+Entries in this document are published only after coordinated disclosure under the policy in [`SECURITY.md`](../../SECURITY.md). New issues must be reported privately to **security@votechain.dev** — please do not open public issues or pull requests for undisclosed vulnerabilities. Reporters can expect an acknowledgement within the SLA defined in `SECURITY.md`, and details are held under embargo until a fix version is released or the embargo period agreed with the reporter expires.
+
+## Summary
+
+| ID | Severity | Component | Status | Fix version |
+|----|----------|-----------|--------|-------------|
+| KI-001 | Medium | `contracts/governance/src/lib.rs` → `cast_vote`, `cast_vote_with_delegators` | Accepted | Planned for v0.2.0 (SC-020) |
+| KI-002 | Low | `contracts/governance/src/lib.rs` → `execute`, `cancel`, `update_quorum` | Accepted | By design for v0.1.x (multi-sig admin recommended for production) |
+| KI-003 | Informational | `contracts/governance/src/lib.rs` → `create_proposal` | Accepted | No fix planned (by design) |
+| KI-004 | Informational | `contracts/governance/src/storage.rs`, `contracts/token/src/storage.rs` | Accepted | No fix planned (intentional) |
+| KI-005 | Low | `contracts/governance/src/lib.rs` → `create_proposal` | Accepted | No fix planned (by design) |
+
 ---
 
 ## KI-001 — Vote Weight Recycling (No Snapshot Mechanism)
@@ -9,6 +23,7 @@ This document lists known limitations and accepted risks in VoteChain v0.1.1, pr
 **Severity:** Medium  
 **Component:** `contracts/governance/src/lib.rs` → `cast_vote`, `cast_vote_with_delegators`  
 **Status:** Accepted — Planning SC-020 snapshot mechanism for v0.2.0  
+**Fix version:** Planned for v0.2.0 (SC-020)  
 
 **Description:**  
 Vote weight is read from the voter's live token balance at the time `cast_vote` is called. After voting, a voter can transfer their tokens to a second address, which can then vote on the same proposal with the same tokens. This allows a single economic position to cast votes with weight exceeding its actual stake across multiple addresses (token recycling).
@@ -43,6 +58,7 @@ See `docs/security/SEC-011-flash-loan-investigation.md` for a detailed analysis 
 **Severity:** Low  
 **Component:** `contracts/governance/src/lib.rs` → `execute`, `cancel`, `update_quorum`  
 **Status:** Accepted — by design for v0.1.x  
+**Fix version:** By design for v0.1.x — multi-sig admin recommended for production deployments  
 
 **Description:**  
 A single admin address controls proposal execution, cancellation, and quorum updates. If the admin key is compromised, an attacker can cancel any active proposal or execute any passed proposal.
@@ -63,6 +79,7 @@ Multi-sig and time-lock primitives are external to this contract. Integrators ar
 **Severity:** Informational  
 **Component:** `contracts/governance/src/lib.rs` → `create_proposal`  
 **Status:** Accepted  
+**Fix version:** No fix planned (by design)  
 
 **Description:**  
 Any address can create an unlimited number of proposals at no cost beyond the Stellar transaction fee. This could be used to spam the proposal list and increase storage costs.
@@ -80,6 +97,7 @@ Require a minimum token balance to create a proposal, or impose a cooldown perio
 **Severity:** Informational  
 **Component:** `contracts/governance/src/storage.rs`, `contracts/token/src/storage.rs`  
 **Status:** Accepted — intentional  
+**Fix version:** No fix planned (intentional)  
 
 **Description:**  
 Several storage helpers use `.unwrap_or(0)` or `.unwrap_or((0, 0, 0))` to return a default value when a key is absent (e.g., `proposal_count`, `get_version`, `balance_of`). These are not panics — they return a safe default — but auditors should verify that the defaults are semantically correct in all call sites.
@@ -94,6 +112,7 @@ None identified. All call sites treat the default as the correct initial value (
 **Severity:** Low  
 **Component:** `contracts/governance/src/lib.rs` → `create_proposal`  
 **Status:** Accepted  
+**Fix version:** No fix planned (by design)  
 
 **Description:**  
 The `quorum` parameter is caller-supplied with no minimum enforced beyond `> 0`. A proposer can set `quorum = 1`, meaning a single token unit is sufficient for the proposal to pass.

@@ -10,11 +10,81 @@ Fixes are applied to `main` first. If you are running a fork or a pinned commit,
 
 ---
 
+## Vulnerability Disclosure Policy
+
+This section is the authoritative statement of how we handle security reports. The
+[Responsible Disclosure](#responsible-disclosure), [Contact](#contact),
+[Response SLA](#response-sla) and [Incident Response](#incident-response) sections
+below are part of this policy and must be read together with it.
+
+### Reporting channels
+
+| Channel | Details | Expected first response |
+|---------|---------|-------------------------|
+| Email | **security@votechain.dev** (monitored by maintainers) | ≤ 48 hours |
+| GitHub Private Advisory | [GitHub Security Advisories](https://github.com/veracindarella/votechain-contracts/security/advisories/new) — confidential, no email required | ≤ 48 hours |
+
+Reports are handled confidentially by the maintainers. We will never ask you to
+disclose a working exploit publicly, and we will not share your report outside the
+maintainer team without your consent.
+
+### Acknowledgement and triage SLA
+
+| Milestone | Target |
+|-----------|--------|
+| Acknowledgement of the report | **≤ 48 hours** |
+| Triage and severity assignment (shared with the reporter) | **≤ 7 days** |
+| Patch — Critical (loss of funds, vote forgery, governance takeover) | **≤ 30 days** |
+| Patch — High | **≤ 60 days** |
+| Patch — Medium / Low | Next scheduled release |
+| Status updates during remediation | At least every 7 days |
+
+If you do not receive an acknowledgement within 48 hours, please follow up through
+the other channel listed above.
+
+### Embargo process
+
+1. **Private report.** The vulnerability is reported privately through one of the
+   channels above. It must **not** be filed as a public GitHub Issue, and no
+   proof-of-concept, exploit code, or write-up may be published while the embargo
+   is in effect.
+2. **Embargo period.** The report is under embargo from the moment it is received.
+   During the embargo the maintainers work on the fix privately (for example in a
+   GitHub Security Advisory fork) and keep the reporter informed at least every
+   7 days.
+3. **Coordinated disclosure date.** We agree a disclosure date with the reporter,
+   normally shortly after the patched release is published. The **default maximum
+   embargo is 90 days from the date of the report**; if a fix cannot be shipped
+   within that window we will explain why and agree an extension with the reporter
+   in writing.
+4. **No premature public disclosure.** Neither the maintainers nor the reporter
+   publish details, a public issue, or a PoC before the fix is released, unless
+   both parties agree otherwise (for example if an exploit is already observed in
+   the wild, in which case we follow the [Incident Response](#incident-response)
+   procedure).
+5. **Release and credit.** Once the fix is released we publish a GitHub Security
+   Advisory and a CHANGELOG entry, and credit the reporter in the
+   [Hall of Fame](#hall-of-fame--acknowledgements) and release notes — unless the
+   reporter asks to remain anonymous.
+6. **Early disclosure by the reporter.** If the reporter intends to disclose before
+   the agreed date, we ask that they notify us first so we can coordinate; we will
+   not take action against reporters who follow this policy in good faith.
+
+### Already-disclosed issues
+
+Issues that have been disclosed and fixed are tracked in
+[`docs/security/known-issues.md`](docs/security/known-issues.md), together with the
+version in which each fix shipped. Please check that file before reporting — if an
+issue is already listed there, no new report is needed.
+
+---
+
 ## Responsible Disclosure
 
 Please **do not** open a public GitHub Issue for security vulnerabilities. Public disclosure before a fix is available puts all users at risk.
 
-Follow this process instead:
+Follow this process instead (see the [Vulnerability Disclosure Policy](#vulnerability-disclosure-policy) above for the full embargo rules):
+=======
 
 1. **Report privately** using one of the contact methods below.
 2. We **acknowledge your report within 48 hours**.
@@ -67,7 +137,7 @@ For sensitive details (working exploits, private data), encrypt your report:
 | Patch — High | ≤ 60 days |
 | Patch — Medium / Low | Next scheduled release |
 | Status updates during remediation | At least every 7 days |
-| Coordinated public disclosure | Agreed with reporter, typically after the fix is released (max 90 days from report) |
+| Coordinated public disclosure | Agreed with reporter, typically after the fix is released (default max embargo: 90 days from report — see [Embargo process](#embargo-process)) |
 
 ---
 
@@ -115,8 +185,9 @@ When a vulnerability is confirmed or an exploit is observed on a live deployment
 2. **Assess** — identify affected deployments, proposals and funds; preserve on-chain evidence (transaction hashes, events).
 3. **Remediate** — develop and review the fix privately (GitHub Security Advisory fork); add regression tests.
 4. **Recover** — deploy the fix via the [upgrade procedure](docs/upgrading.md), then `unpause`.
-5. **Communicate** — publish a GitHub Security Advisory and CHANGELOG entry; notify integrators.
-6. **Review** — publish a post-mortem within 14 days of resolution.
+5. **Communicate** — publish a GitHub Security Advisory and CHANGELOG entry; notify integrators. If the incident was reported under embargo, coordinate the disclosure date with the reporter as described in the [Embargo process](#embargo-process).
+6. **Record** — add the disclosed issue and its fix version to [`docs/security/known-issues.md`](docs/security/known-issues.md).
+7. **Review** — publish a post-mortem within 14 days of resolution.
 
 ---
 

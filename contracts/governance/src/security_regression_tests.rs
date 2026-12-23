@@ -570,6 +570,69 @@ fn sec_009_network_isolation_repeated_reinit_preserves_config() {
     assert_eq!(config_after.max_duration, original_config.max_duration);
 }
 
+// ── #652: restrict_admin_vote toggle ─────────────────────────────────────────
+
+/// #652: with `restrict_admin_vote` enabled, the admin cannot vote on a
+/// proposal they created themselves.
+#[test]
+fn restrict_admin_vote_on_blocks_admin_on_own_proposal() {
+    let t = setup_env();
+    t.client.set_restrict_admin_vote(&true);
+    assert!(t.client.get_config().unwrap().restrict_admin_vote);
+
+    TokenContractClient::new(&t.env, &t.token_id).mint(&t.admin, &t.admin, &50);
+    let pid = create_test_proposal(&t, &t.admin);
+
+    let res = t.client.try_cast_vote(&t.admin, &pid, &Vote::Yes, &None);
+    assert_eq!(res, Err(Ok(ContractError::AdminVoteRestricted)));
+
+    assert!(!t.client.has_voted(&pid, &t.admin));
+    assert!(t.client.get_vote(&pid, &t.admin).is_none());
+    let p = t.client.get_proposal(&pid);
+    assert_eq!(p.votes_yes, 0);
+    assert_eq!(p.votes_no, 0);
+    assert_eq!(p.votes_abstain, 0);
+}
+
+/// #652: with `restrict_admin_vote` disabled, the admin may vote on their own
+/// proposal and the vote record is stored.
+#[test]
+fn restrict_admin_vote_off_allows_admin_on_own_proposal() {
+    let t = setup_env();
+    t.client.set_restrict_admin_vote(&false);
+    assert!(!t.client.get_config().unwrap().restrict_admin_vote);
+
+    TokenContractClient::new(&t.env, &t.token_id).mint(&t.admin, &t.admin, &50);
+    let pid = create_test_proposal(&t, &t.admin);
+
+    t.client.cast_vote(&t.admin, &pid, &Vote::Yes, &None);
+
+    let record = t.client.get_vote(&pid, &t.admin).unwrap();
+    assert_eq!(record.weight, 50);
+    assert!(t.client.has_voted(&pid, &t.admin));
+    assert_eq!(t.client.get_proposal(&pid).votes_yes, 50);
+}
+
+/// #652: with `restrict_admin_vote` enabled, a non-admin voter can still vote
+/// on a proposal created by the admin.
+#[test]
+fn restrict_admin_vote_on_allows_non_admin_on_admin_proposal() {
+    let t = setup_env();
+    t.client.set_restrict_admin_vote(&true);
+    assert!(t.client.get_config().unwrap().restrict_admin_vote);
+
+    let voter = Address::generate(&t.env);
+    TokenContractClient::new(&t.env, &t.token_id).mint(&t.admin, &voter, &75);
+    let pid = create_test_proposal(&t, &t.admin);
+
+    t.client.cast_vote(&voter, &pid, &Vote::Yes, &None);
+
+    let record = t.client.get_vote(&pid, &voter).unwrap();
+    assert_eq!(record.weight, 75);
+    assert!(t.client.has_voted(&pid, &voter));
+    assert_eq!(t.client.get_proposal(&pid).votes_yes, 75);
+}
+
 // ── #653: zero / sentinel address rejection on all entrypoints ───────────────
 
 /// #653: The Stellar sentinel address (all-zero StrKey) must be rejected with

@@ -33,6 +33,103 @@ describe("cross-origin isolation & permissions headers", () => {
   });
 });
 
+describe("SEC-012 content security policy", () => {
+  it("sets a Content-Security-Policy header matching SEC-012", async () => {
+    const response = await request(app).get("/probe");
+    const csp = String(response.headers["content-security-policy"] ?? "");
+
+    expect(csp).not.toBe("");
+    expect(csp).not.toContain("unsafe-inline");
+    expect(csp).not.toContain("unsafe-eval");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toContain("object-src 'none'");
+    expect(csp).toContain("report-uri /csp-report");
+    expect(csp).toContain("report-to csp-endpoint");
+  });
+
+  it("sets a Reporting-Endpoints header pointing at /csp-report", async () => {
+    const response = await request(app).get("/probe");
+    const reportingEndpoints = String(
+      response.headers["reporting-endpoints"] ?? "",
+    );
+
+    expect(reportingEndpoints).toContain("csp-endpoint");
+    expect(reportingEndpoints).toContain("/csp-report");
+  });
+});
+
+describe("CSP violation reporting", () => {
+  const reportApp = express()
+    .use(securityHeaders)
+    .use(express.json({ type: ["application/csp-report", "application/reports+json"] }));
+
+  reportApp.post("/csp-report", (_req, res) => res.status(204).end());
+
+  it("accepts a legacy application/csp-report body and returns 204", async () => {
+    const response = await request(reportApp)
+      .post("/csp-report")
+      .set("Content-Type", "application/csp-report")
+      .send({
+        "csp-report": {
+          "document-uri": "https://app.example.test/",
+          "violated-directive": "script-src",
+          "blocked-uri": "https://evil.example.test/x.js",
+        },
+      });
+
+    expect(response.status).toBe(204);
+  });
+
+  it("accepts a report-to application/reports+json array and returns 204", async () => {
+    const response = await request(reportApp)
+      .post("/csp-report")
+      .set("Content-Type", "application/reports+json")
+      .send([
+        {
+          type: "csp-violation",
+          url: "https://app.example.test/",
+          body: {
+            documentURL: "https://app.example.test/",
+            effectiveDirective: "script-src",
+            blockedURL: "https://evil.example.test/x.js",
+          },
+        },
+      ]);
+
+    expect(response.status).toBe(204);
+  });
+});
+
+describe("widget embed exception", () => {
+  const embedApp = express()
+    .use(securityHeaders)
+    .use((req, res, next) => {
+      const origin = req.headers.origin;
+      if (origin === "https://widget.example.test") {
+        res.setHeader("Access-Control-Allow-Origin", origin);
+        res.setHeader("Access-Control-Allow-Credentials", "true");
+        res.setHeader("Vary", "Origin");
+      }
+      next();
+    });
+
+  embedApp.get("/api/proposals", (_req, res) => res.json({ proposals: [] }));
+
+  it("allows a CORS-mode fetch of /api/proposals for an allowed origin", async () => {
+    const response = await request(embedApp)
+      .get("/api/proposals")
+      .set("Origin", "https://widget.example.test");
+
+    expect(response.status).toBe(200);
+    expect(response.headers["access-control-allow-origin"]).toBe(
+      "https://widget.example.test",
+    );
+    expect(response.headers["cross-origin-opener-policy"]).toBe("same-origin");
+    expect(response.headers["cross-origin-embedder-policy"]).toBe("require-corp");
+    expect(response.headers["permissions-policy"]).toBeDefined();
+  });
+});
+
 describe("CSP nonce for inline scripts", () => {
   const extractNonce = (csp: string): string | undefined => {
     const match = csp.match(/'nonce-([^']+)'/);

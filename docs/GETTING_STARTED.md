@@ -355,7 +355,23 @@ test result: ok. 45 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 ## Running Tests
 
+> **Running tests for a specific area?** See the
+> [Running Tests by Area](../CONTRIBUTING.md#running-tests-by-area) section in
+> `CONTRIBUTING.md` for copy-paste commands covering every part of the repo:
+>
+> | Area | Command |
+> |------|---------|
+> | Rust contracts | `cargo test` |
+> | Backend (Vitest) | `npm test` in `backend/` |
+> | Frontend (Vitest) | `npm test` in `frontend/` |
+> | End-to-end (Playwright) | `npx playwright test` |
+> | Indexer e2e | `npm run test:e2e` in `indexer/` |
+> | Fuzz tests | `cargo fuzz run <target>` |
+>
+> The commands below cover the Rust contract suite in more detail.
+
 ### Run All Tests
+=======
 
 ```bash
 make test
