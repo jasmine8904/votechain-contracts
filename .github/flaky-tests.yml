@@ -1,0 +1,43 @@
+# Flaky-test quarantine manifest
+#
+# Known-flaky tests are listed here so CI can:
+#   1. Report them as backlog items (owner + fix deadline).
+#   2. Apply the retry policy to genuinely transient failures.
+#
+# Schema (per entry):
+#   test:        Test identifier (file path, or file path + test name).
+#   owner:       GitHub handle or team responsible for fixing the flake.
+#   deadline:    ISO-8601 date (YYYY-MM-DD) by which the flake must be fixed.
+#   reason:      Short description of the observed flakiness.
+#   issue:       Optional tracking issue reference (e.g. "#123").
+#
+# Entries past their deadline are reported as overdue backlog items by CI.
+# Remove an entry once the underlying flake has been fixed.
+
+version: 1
+
+# Retry policy applied to genuinely transient test failures.
+# A single retry is allowed; persistent failures are still reported.
+retry_policy:
+  max_retries: 1
+  # Only retry failures that look transient (network/timeout/race conditions).
+  retry_on:
+    - timeout
+    - network
+    - connection_reset
+    - econnreset
+    - etimedout
+  # Never retry these — they indicate real, deterministic failures.
+  never_retry_on:
+    - assertion
+    - syntax_error
+    - compile_error
+
+# Quarantined tests. Each entry must have an owner and a fix deadline.
+quarantined: []
+# Example entry (uncomment and fill in when a flaky test is identified):
+#   - test: tests/integration/sync.spec.ts::handles concurrent writes
+#     owner: "@platform-team"
+#     deadline: "2025-12-31"
+#     reason: "Intermittent race condition under parallel CI load."
+#     issue: "#123"

@@ -19,7 +19,12 @@
  * proposal titles and descriptions, preventing stored XSS attacks.
  */
 import { describe, it, expect } from 'vitest';
-import { sanitizeText, sanitizeProposal } from './sanitize';
+import {
+  sanitizeText,
+  sanitizeProposal,
+  sanitizeWalletAddress,
+  sanitizeTransactionXdr,
+} from './sanitize';
 
 describe('sanitizeText', () => {
   it('strips <script> tags and their content entirely', () => {
@@ -114,5 +119,94 @@ describe('sanitizeProposal', () => {
     expect(result.title).not.toContain('<b>');
     expect(result.title).toContain('Title');
     // description is optional; should be passed through as-is if absent.
+  });
+});
+
+describe('sanitizeWalletAddress', () => {
+  // A syntactically valid Stellar public key (56 chars, base32 alphabet).
+  const VALID_ADDRESS = 'G' + 'A'.repeat(55);
+
+  it('returns a valid Stellar address unchanged', () => {
+    expect(sanitizeWalletAddress(VALID_ADDRESS)).toBe(VALID_ADDRESS);
+  });
+
+  it('strips script tags from wallet addresses', () => {
+    const input = `<script>alert(1)</script>${VALID_ADDRESS}`;
+    const result = sanitizeWalletAddress(input);
+    expect(result).not.toContain('<script>');
+    expect(result).not.toContain('alert');
+    expect(result).toBe(VALID_ADDRESS);
+  });
+
+  it('strips event handler payloads from wallet addresses', () => {
+    const input = `<img src=x onerror=alert(1)>${VALID_ADDRESS}`;
+    const result = sanitizeWalletAddress(input);
+    expect(result).not.toContain('<img');
+    expect(result).not.toContain('onerror');
+    expect(result).toBe(VALID_ADDRESS);
+  });
+
+  it('removes control characters and whitespace', () => {
+    const input = `G${'A'.repeat(20)}\u0000\u0007\n\t${'A'.repeat(34)}`;
+    const result = sanitizeWalletAddress(input);
+    expect(result).toBe(VALID_ADDRESS);
+    expect(result).not.toMatch(/[\u0000-\u001f\u007f\s]/);
+  });
+
+  it('truncates overlong values to the maximum address length', () => {
+    const input = 'G' + 'A'.repeat(200);
+    const result = sanitizeWalletAddress(input);
+    expect(result.length).toBeLessThanOrEqual(56);
+    expect(result).toBe(VALID_ADDRESS);
+  });
+
+  it('returns an empty string for non-string input', () => {
+    expect(sanitizeWalletAddress(null as unknown as string)).toBe('');
+    expect(sanitizeWalletAddress(undefined as unknown as string)).toBe('');
+    expect(sanitizeWalletAddress(123 as unknown as string)).toBe('');
+  });
+});
+
+describe('sanitizeTransactionXdr', () => {
+  // Representative base64-encoded XDR envelope (no HTML-significant chars).
+  const VALID_XDR = 'AAAAAgAAAAB' + 'A'.repeat(40) + '==';
+
+  it('returns valid base64 XDR unchanged', () => {
+    expect(sanitizeTransactionXdr(VALID_XDR)).toBe(VALID_XDR);
+  });
+
+  it('strips script tags from transaction XDR', () => {
+    const input = `<script>alert(1)</script>${VALID_XDR}`;
+    const result = sanitizeTransactionXdr(input);
+    expect(result).not.toContain('<script>');
+    expect(result).not.toContain('alert');
+    expect(result).toBe(VALID_XDR);
+  });
+
+  it('strips event handler payloads from transaction XDR', () => {
+    const input = `<img src=x onerror=alert(1)>${VALID_XDR}`;
+    const result = sanitizeTransactionXdr(input);
+    expect(result).not.toContain('<img');
+    expect(result).not.toContain('onerror');
+    expect(result).toBe(VALID_XDR);
+  });
+
+  it('removes control characters and whitespace from XDR', () => {
+    const input = `${VALID_XDR.slice(0, 10)}\u0000\n\t${VALID_XDR.slice(10)}`;
+    const result = sanitizeTransactionXdr(input);
+    expect(result).toBe(VALID_XDR);
+    expect(result).not.toMatch(/[\u0000-\u001f\u007f\s]/);
+  });
+
+  it('truncates overlong XDR values', () => {
+    const input = 'A'.repeat(10000);
+    const result = sanitizeTransactionXdr(input);
+    expect(result.length).toBeLessThanOrEqual(4096);
+  });
+
+  it('returns an empty string for non-string input', () => {
+    expect(sanitizeTransactionXdr(null as unknown as string)).toBe('');
+    expect(sanitizeTransactionXdr(undefined as unknown as string)).toBe('');
+    expect(sanitizeTransactionXdr(123 as unknown as string)).toBe('');
   });
 });

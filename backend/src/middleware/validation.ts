@@ -67,6 +67,28 @@ export const createProposalSchema = z.object({
     .int("duration must be an integer")
     .min(60, "duration must be at least 60 seconds")
     .max(2_592_000, "duration must not exceed 2592000 seconds (30 days)"),
+
+  choices: z
+    .array(
+      z
+        .string({ invalid_type_error: "choices entries must be strings" })
+        .min(1, "choices entries must be at least 1 character")
+        .max(128, "choices entries must not exceed 128 characters"),
+      { invalid_type_error: "choices must be an array of strings" }
+    )
+    .max(32, "choices must not contain more than 32 entries")
+    .optional(),
+
+  tags: z
+    .array(
+      z
+        .string({ invalid_type_error: "tags entries must be strings" })
+        .min(1, "tags entries must be at least 1 character")
+        .max(32, "tags entries must not exceed 32 characters"),
+      { invalid_type_error: "tags must be an array of strings" }
+    )
+    .max(16, "tags must not contain more than 16 entries")
+    .optional(),
 });
 
 /**
@@ -91,6 +113,11 @@ export const castVoteSchema = z.object({
     .string({ required_error: "voter is required" })
     .length(56, "voter must be a 56-character Stellar address")
     .regex(/^G/, 'voter must start with "G" (Stellar public key format)'),
+
+  comment: z
+    .string({ invalid_type_error: "comment must be a string" })
+    .max(512, "comment must not exceed 512 characters")
+    .optional(),
 });
 
 // ── Exported types ────────────────────────────────────────────────────────────
@@ -177,6 +204,7 @@ export const webhookConfigSchema = z.object({
 
   webhook_url: z
     .string({ required_error: "webhook_url is required" })
+    .max(2_048, "webhook_url must not exceed 2048 characters")
     .url("webhook_url must be a valid URL"),
 
   events: z
@@ -209,7 +237,21 @@ export const webhookConfigSchema = z.object({
     })
     .optional(),
 
-  metadata: z.record(z.string()).optional(),
+  metadata: z
+    .record(
+      z
+        .string({ invalid_type_error: "metadata values must be strings" })
+        .max(256, "metadata values must not exceed 256 characters")
+    )
+    .refine(
+      (record) => Object.keys(record).length <= 32,
+      "metadata must not contain more than 32 entries"
+    )
+    .refine(
+      (record) => Object.keys(record).every((key) => key.length <= 64),
+      "metadata keys must not exceed 64 characters"
+    )
+    .optional(),
 });
 
 export type WebhookConfigBody = z.infer<typeof webhookConfigSchema>;
@@ -286,5 +328,34 @@ export function validateBodyWithDepthLimit<T>(
     }
 
     return validateBody(schema)(req, res, next);
+  };
+}
+
+/**
+ * Returns an Express middleware that only enforces the nesting-depth cap on
+ * `req.body`. Use this for routes that do not validate against a zod schema
+ * (e.g. free-form or pass-through endpoints) so they still reject deeply
+ * nested payloads with a 400 VALIDATION_ERROR referencing `_root`.
+ */
+export function validateDepthLimit(maxDepth: number = DEFAULT_MAX_DEPTH) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const depth = measureDepth(req.body);
+
+    if (depth > maxDepth) {
+      res.status(400).json({
+        error: {
+          code: "VALIDATION_ERROR",
+          fields: [
+            {
+              field: "_root",
+              message: `request body exceeds maximum nesting depth of ${maxDepth}`,
+            },
+          ],
+        },
+      });
+      return;
+    }
+
+    return next();
   };
 }

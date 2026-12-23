@@ -127,3 +127,69 @@ describe("request timeout (#519)", () => {
     expect((await request(a).get("/override")).status).toBe(200);
   });
 });
+
+describe("input length and depth caps (#645)", () => {
+  async function app() {
+    const { jsonBodyParser } = await import("../src/middleware/jsonBodyParser");
+    const { validateBody } = await import("../src/middleware/validateBody");
+    const { globalErrorHandler } = await import("../src/middleware/errorHandler");
+    const limits = {
+      title: 100,
+      description: 500,
+      tags: { maxItems: 5, maxItemLength: 20 },
+    };
+    const a = express()
+      .use(jsonBodyParser())
+      .post("/items", validateBody(limits), (_q, r) => r.json({ ok: true }))
+      .use(globalErrorHandler);
+    return a;
+  }
+
+  const post = (a: express.Express, body: unknown) =>
+    request(a).post("/items").set("Content-Type", "application/json").send(body as object);
+
+  it("rejects oversized fields with a 400 naming the field", async () => {
+    const a = await app();
+    const longTitle = await post(a, { title: "t".repeat(101), description: "ok" });
+    expect(longTitle.status).toBe(400);
+    expect(longTitle.body.error.code).toBe("VALIDATION_ERROR");
+    expect(JSON.stringify(longTitle.body)).toContain("title");
+
+    const longDescription = await post(a, { title: "ok", description: "d".repeat(501) });
+    expect(longDescription.status).toBe(400);
+    expect(longDescription.body.error.code).toBe("VALIDATION_ERROR");
+    expect(JSON.stringify(longDescription.body)).toContain("description");
+  });
+
+  it("rejects arrays exceeding their max length", async () => {
+    const a = await app();
+    const r = await post(a, {
+      title: "ok",
+      description: "ok",
+      tags: ["a", "b", "c", "d", "e", "f"],
+    });
+    expect(r.status).toBe(400);
+    expect(r.body.error.code).toBe("VALIDATION_ERROR");
+    expect(JSON.stringify(r.body)).toContain("tags");
+  });
+
+  it("rejects deeply nested payloads", async () => {
+    const a = await app();
+    let nested: unknown = "leaf";
+    for (let i = 0; i < 50; i++) nested = { child: nested };
+    const r = await post(a, { title: "ok", description: "ok", meta: nested });
+    expect(r.status).toBe(400);
+    expect(JSON.stringify(r.body).toLowerCase()).toContain("nesting depth");
+  });
+
+  it("accepts a valid payload within limits", async () => {
+    const a = await app();
+    const r = await post(a, {
+      title: "a title",
+      description: "a description",
+      tags: ["one", "two"],
+    });
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({ ok: true });
+  });
+});

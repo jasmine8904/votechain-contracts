@@ -27,7 +27,7 @@ import {
 } from "../middleware/redisCache";
 import { proposalEtag } from "../middleware/proposalEtag";
 import { adminAuth } from "../middleware/adminAuth";
-import { validateAddressParam } from "../middleware/validation";
+import { validateAddressParam, validateBodyWithDepthLimit } from "../middleware/validation";
 import { ContractService, createContractServiceFromEnv, type Proposal, type ProposalState } from "../services/contractService";
 
 const router = Router();
@@ -201,7 +201,17 @@ router.get("/proposals/:id", proposalEtag, cacheProposalItem, async (req: Reques
 });
 
 // POST /proposals — create a new proposal on-chain
-router.post("/proposals", async (req: Request, res: Response) => {
+router.post(
+  "/proposals",
+  validateBodyWithDepthLimit({
+    title: { type: "string", minLength: 1, maxLength: 128 },
+    description: { type: "string", minLength: 1, maxLength: 1024 },
+    quorum: { type: "integer", min: 1 },
+    duration: { type: "integer", min: 60, max: 2_592_000 },
+    proposer: { type: "string", maxLength: 128, optional: true },
+    choices: { type: "array", maxItems: 50, optional: true },
+  }),
+  async (req: Request, res: Response) => {
   try {
     const { title, description, quorum, duration, proposer } = req.body as {
       title: string;
@@ -263,7 +273,8 @@ router.post("/proposals", async (req: Request, res: Response) => {
     console.error("[POST /proposals] Error:", err);
     res.status(500).json({ error: (err as Error).message ?? "Failed to create proposal" });
   }
-});
+  }
+);
 
 // POST /proposals/:id/finalize — finalize a proposal after voting ends
 router.post("/proposals/:id/finalize", async (req: Request, res: Response) => {
@@ -333,11 +344,18 @@ router.post("/proposals/:id/execute", adminAuth, async (req: Request, res: Respo
 });
 
 // POST /proposals/invalidate — admin-only; protected by JWT auth middleware
-router.post("/proposals/invalidate", adminAuth, async (req: Request, res: Response) => {
-  const { id } = req.body as { id?: string };
-  await invalidateProposalCache(id);
-  res.json({ ok: true, invalidated: id ?? "list" });
-});
+router.post(
+  "/proposals/invalidate",
+  adminAuth,
+  validateBodyWithDepthLimit({
+    id: { type: "string", maxLength: 128, optional: true },
+  }),
+  async (req: Request, res: Response) => {
+    const { id } = req.body as { id?: string };
+    await invalidateProposalCache(id);
+    res.json({ ok: true, invalidated: id ?? "list" });
+  }
+);
 
 // GET /metrics/cache — exposes hit/miss counters
 router.get("/metrics/cache", (_req: Request, res: Response) => {

@@ -78,6 +78,9 @@ fn test_already_voted_yes_then_yes_rejected() {
         1,
         "expected exactly one vote event after the first cast"
     );
+    let original_record = t.client.get_vote(&proposal_id, &voter).unwrap();
+    assert_eq!(original_record.vote_type, Vote::Yes);
+    assert_eq!(original_record.weight, 1_000_000);
 
     // Second vote: Yes → must return AlreadyVoted.
     let result = t
@@ -87,6 +90,29 @@ fn test_already_voted_yes_then_yes_rejected() {
         result,
         Err(Ok(ContractError::AlreadyVoted)),
         "expected AlreadyVoted (#10) on Yes→Yes double-vote"
+    );
+
+    let after_same_choice = t.client.get_vote(&proposal_id, &voter).unwrap();
+    assert_eq!(after_same_choice.vote_type, original_record.vote_type);
+    assert_eq!(after_same_choice.weight, original_record.weight);
+    assert_eq!(after_same_choice.comment_hash, original_record.comment_hash);
+
+    // A different choice must also be rejected without changing the record.
+    let result = t
+        .client
+        .try_cast_vote(&voter, &proposal_id, &Vote::No, &None);
+    assert_eq!(
+        result,
+        Err(Ok(ContractError::AlreadyVoted)),
+        "expected AlreadyVoted (#10) when changing Yes to No"
+    );
+
+    let after_different_choice = t.client.get_vote(&proposal_id, &voter).unwrap();
+    assert_eq!(after_different_choice.vote_type, original_record.vote_type);
+    assert_eq!(after_different_choice.weight, original_record.weight);
+    assert_eq!(
+        after_different_choice.comment_hash,
+        original_record.comment_hash
     );
 
     // No additional vote event must have been emitted.

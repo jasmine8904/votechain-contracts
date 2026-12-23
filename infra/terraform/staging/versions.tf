@@ -30,6 +30,15 @@ terraform {
 
   # Remote state stored in S3 + DynamoDB for locking.
   # Bucket and table are bootstrapped separately (see infra/terraform/bootstrap/).
+  #
+  # The values below are defaults; CI (terraform-staging.yml) overrides them via
+  # `-backend-config` / TF_BACKEND_* environment variables so the same config can
+  # target different accounts/regions:
+  #   TF_BACKEND_BUCKET           -> bucket
+  #   TF_BACKEND_KEY              -> key
+  #   TF_BACKEND_REGION           -> region
+  #   TF_BACKEND_DYNAMODB_TABLE   -> dynamodb_table
+  # `dynamodb_table` enables state locking so concurrent applies are rejected.
   backend "s3" {
     bucket         = "votechain-terraform-state"
     key            = "staging/terraform.tfstate"
