@@ -238,9 +238,94 @@ NETWORK=testnet ./scripts/deploy.sh
    - Never commit private keys to the repository
    - Add secrets to `.gitignore`
 
+## Blue-Green / Canary Rollout Strategy
+
+Backend releases are never deployed directly over the live target. Instead, every release is deployed to a **parallel target** (green) while the current target (blue) keeps serving traffic. Traffic is then shifted gradually (canary) or all at once (blue-green cutover), and a failed canary is reverted automatically.
+
+### 1. Parallel Target Deployment
+
+Each release is deployed to a new, isolated target that is not receiving production traffic:
+
+```bash
+# Deploy the new release to the idle (green) target
+./scripts/deploy.sh --target green --release "$GIT_SHA"
+```
+
+- The blue target continues serving 100% of traffic during the entire build and deploy.
+- The green target is provisioned with the same configuration, secrets, and environment as blue.
+- Deployment to green must succeed (build + start + health check) before any traffic is shifted.
+
+### 2. Health Checks
+
+Before any traffic is shifted, the green target must pass health checks:
+
+```bash
+# Liveness + readiness on the parallel target
+curl -fsS "https://green.<backend-host>/healthz"
+curl -fsS "https://green.<backend-host>/readyz"
+```
+
+- `/healthz` must return `200` within 60 seconds of start.
+- `/readyz` must return `200` (dependencies reachable) before the target is eligible for traffic.
+- If either check fails, the rollout aborts and blue remains untouched.
+
+### 3. Traffic Cutover
+
+Traffic is shifted at the load balancer / reverse proxy layer, never by restarting the live target:
+
+**Canary (gradual):**
+
+```bash
+# Shift 10% -> 50% -> 100% of traffic to green, pausing between steps
+./scripts/traffic-shift.sh --from blue --to green --percent 10
+./scripts/traffic-shift.sh --from blue --to green --percent 50
+./scripts/traffic-shift.sh --from blue --to green --percent 100
+```
+
+**Blue-green (instant cutover):**
+
+```bash
+./scripts/traffic-shift.sh --from blue --to green --percent 100
+```
+
+- Traffic shifting is atomic at the proxy layer, so there is no downtime window.
+- After cutover, the previous target (blue) is kept warm for a rollback window (default 30 minutes) before being decommissioned.
+
+### 4. Automatic Rollback on Failed Canary
+
+During the canary window, the pipeline continuously evaluates error rate, latency, and health checks on the green target. If any threshold is breached, traffic is automatically shifted back to blue:
+
+```yaml
+# .github/workflows/deploy-backend.yml (canary job excerpt)
+- name: Canary rollout with auto-revert
+  run: |
+    ./scripts/traffic-shift.sh --from blue --to green --percent 10
+    if ! ./scripts/canary-watch.sh --target green --duration 5m \
+         --max-error-rate 0.01 --max-p99-latency-ms 500; then
+      echo "Canary failed - reverting traffic to blue"
+      ./scripts/traffic-shift.sh --from green --to blue --percent 100
+      exit 1
+    fi
+    ./scripts/traffic-shift.sh --from blue --to green --percent 100
+```
+
+- **Trigger conditions for auto-revert:** `/healthz` or `/readyz` failing, error rate above 1%, or p99 latency above 500 ms during the canary window.
+- **Revert action:** traffic is shifted back to blue atomically; the failed green target is left running for post-mortem inspection and then torn down.
+- **Manual rollback:** run `./scripts/traffic-shift.sh --from green --to blue --percent 100` at any time.
+
+### Rollout Checklist
+
+1. ✅ Deploy release to green target (blue keeps serving)
+2. ✅ Green passes `/healthz` and `/readyz`
+3. ✅ Shift 10% canary traffic and watch metrics
+4. ✅ On failure: auto-revert to blue, investigate, fix, redeploy
+5. ✅ On success: shift to 100%, keep blue warm for the rollback window
+6. ✅ Decommission blue after the rollback window expires
+
 ## Mainnet Deployment
 
 To add mainnet deployments:
+=======
 
 1. Create `config/mainnet.toml` with mainnet RPC URL
 2. Create `.github/workflows/deploy-mainnet.yml` (similar to testnet)

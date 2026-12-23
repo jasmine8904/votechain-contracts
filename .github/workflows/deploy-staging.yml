@@ -14,6 +14,7 @@ on:
       - 'scripts/deploy.sh'
       - 'scripts/deploy_staging.sh'
       - 'scripts/smoke_test_staging.sh'
+      - 'scripts/blue_green_deploy.sh'
       - '.github/workflows/deploy-staging.yml'
 
 concurrency:
@@ -70,13 +71,63 @@ jobs:
           chmod +x scripts/check-db-migrations.sh
           ./scripts/check-db-migrations.sh
 
-      - name: Deploy to staging
+      # ── Blue-green / canary deployment ───────────────────────────────────
+      # Closes #598: deploy the new release to a parallel (inactive) target,
+      # shift a small percentage of traffic to it, run health checks, and
+      # only cut over fully when the canary is healthy. A failed canary or
+      # health check automatically reverts traffic to the previous target.
+      - name: Deploy to staging (blue-green / canary)
         id: deploy
         env:
           STELLAR_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015"
+          CANARY_PERCENT: "10"
+          HEALTH_CHECK_URL: ${{ vars.STAGING_HEALTH_CHECK_URL }}
+          HEALTH_CHECK_RETRIES: "10"
+          HEALTH_CHECK_INTERVAL: "5"
         run: |
-          chmod +x scripts/deploy_staging.sh
-          ./scripts/deploy_staging.sh
+          chmod +x scripts/blue_green_deploy.sh
+          ./scripts/blue_green_deploy.sh deploy
+
+      - name: Run canary health checks
+        id: canary_health
+        env:
+          HEALTH_CHECK_URL: ${{ vars.STAGING_HEALTH_CHECK_URL }}
+          HEALTH_CHECK_RETRIES: "10"
+          HEALTH_CHECK_INTERVAL: "5"
+        run: |
+          chmod +x scripts/blue_green_deploy.sh
+          set +e
+          ./scripts/blue_green_deploy.sh health-check 2>&1 | tee canary-health-output.txt
+          HEALTH_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          {
+            echo "## 🩺 Canary Health Check Results"
+            echo ""
+            if [[ "$HEALTH_EXIT" -eq 0 ]]; then
+              echo "**Status:** ✅ Canary target is healthy"
+            else
+              echo "**Status:** ❌ Canary health check FAILED — traffic will be reverted"
+            fi
+            echo ""
+            echo "### Output"
+            echo '```'
+            cat canary-health-output.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "health-exit=$HEALTH_EXIT" >> "$GITHUB_OUTPUT"
+          exit "$HEALTH_EXIT"
+
+      - name: Cut over traffic to new target
+        id: cutover
+        if: steps.canary_health.outputs.health-exit == '0'
+        env:
+          HEALTH_CHECK_URL: ${{ vars.STAGING_HEALTH_CHECK_URL }}
+        run: |
+          chmod +x scripts/blue_green_deploy.sh
+          ./scripts/blue_green_deploy.sh promote
+======
 
       # ── Smoke Tests ──────────────────────────────────────────────────────
       # Closes #262: run smoke_test_staging.sh after deploy and fail the
@@ -115,17 +166,19 @@ jobs:
           echo "smoke-exit=$SMOKE_EXIT" >> "$GITHUB_OUTPUT"
           exit "$SMOKE_EXIT"
 
-      # ── Rollback on smoke test failure ───────────────────────────────────
+      # ── Rollback on canary/health or smoke test failure ──────────────────
       - name: Rollback staging deployment
-        if: failure() && steps.smoke_test.outputs.smoke-exit != '0'
+        if: failure() && (steps.canary_health.outputs.health-exit != '0' || steps.smoke_test.outputs.smoke-exit != '0')
         env:
           STELLAR_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015"
         run: |
-          echo "⚠️  Smoke tests failed — initiating staging rollback"
-          if [[ -f scripts/deploy_staging.sh ]]; then
+          echo "⚠️  Canary health check or smoke tests failed — reverting traffic to previous target"
+          if [[ -f scripts/blue_green_deploy.sh ]]; then
+            ./scripts/blue_green_deploy.sh rollback || echo "Blue-green rollback failed; manual rollback required."
+          elif [[ -f scripts/deploy_staging.sh ]]; then
             ROLLBACK=1 ./scripts/deploy_staging.sh || echo "Rollback script not yet available; manual rollback required."
           fi
-          echo "::error::Staging smoke tests failed. Deployment has been rolled back."
+          echo "::error::Staging canary/smoke tests failed. Traffic has been reverted to the previous target."
 
       - name: Upload staging env file
         if: always()
@@ -136,6 +189,7 @@ jobs:
             .env.staging
             config/staging.toml
             smoke-test-output.txt
+            canary-health-output.txt
           retention-days: 30
           if-no-files-found: warn
 
@@ -192,7 +246,7 @@ jobs:
         if: always()
         run: |
           if [[ "${{ job.status }}" == "success" ]]; then
-            echo "✅ Staging deploy + smoke tests passed"
+            echo "✅ Staging blue-green deploy + canary health checks + smoke tests passed"
           else
-            echo "❌ Staging deploy or smoke tests failed — see logs above"
+            echo "❌ Staging deploy, canary health check, or smoke tests failed — traffic reverted; see logs above"
           fi

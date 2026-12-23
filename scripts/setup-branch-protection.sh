@@ -46,6 +46,7 @@ gh repo rule create \
     --require-code-reviews \
     --required-approvals 1 \
     --dismiss-stale-reviews \
+    --require-code-owner-reviews \
     --require-branch-protection-status-check \
     2>/dev/null || echo "ℹ️  Status checks rule already exists or rule system differs"
 
@@ -66,7 +67,7 @@ if ! gh repo rule create --help &>/dev/null 2>&1; then
   "required_pull_request_reviews": {
     "dismissal_restrictions": {},
     "dismiss_stale_reviews": true,
-    "require_code_owner_reviews": false,
+    "require_code_owner_reviews": true,
     "required_approving_review_count": 1
   },
   "enforce_admins": true,
@@ -87,6 +88,7 @@ if [ $RESULT -eq 0 ]; then
     echo "  • Require status checks to pass before merge (Build & Test, Build WASM, CodeQL, CodeQL Severity Gate)"
     echo "  • A new high/critical CodeQL finding blocks merge"
     echo "  • Require PR reviews (1 approval minimum)"
+    echo "  • Require CODEOWNERS review for protected paths (contracts/, infra/terraform/)"
     echo "  • Dismiss stale PR reviews when new commits are pushed"
     echo "  • Prevent force pushes and deletions"
     echo "  • Enforce admin rules"

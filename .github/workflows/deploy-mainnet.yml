@@ -303,21 +303,19 @@ jobs:
           chmod +x scripts/smoke_test_staging.sh
           bash scripts/smoke_test_staging.sh
 
-  # ── 4. Canary deployment — deploy to 1 instance at 10% traffic weight ─────────
-  # Deploys to a single canary instance, monitors error rate and latency for
-  # 10 minutes, and auto-rolls back if error rate exceeds 1%. Only proceeds
-  # to the manual promotion gate when the canary is healthy. (#270)
-  canary-deploy:
-    name: Canary Deploy (10% traffic)
+  # ── 4. Blue-green: deploy the new release to a parallel (green) target ───────
+  # The currently-serving (blue) target keeps receiving 100% of traffic while
+  # the green target is deployed and verified. Nothing is cut over here.
+  deploy-green:
+    name: Deploy Green Target (parallel)
     runs-on: ubuntu-latest
     needs: [deploy-staging, staging-smoke-test]
     environment:
       name: canary
       url: https://stellar.expert
     outputs:
-      canary-governance-id: ${{ steps.canary-deploy.outputs.governance-id }}
-      canary-token-id: ${{ steps.canary-deploy.outputs.token-id }}
-      canary-healthy: ${{ steps.monitor.outputs.healthy }}
+      green-governance-id: ${{ steps.green-deploy.outputs.governance-id }}
+      green-token-id: ${{ steps.green-deploy.outputs.token-id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -340,13 +338,10 @@ jobs:
           name: mainnet-wasm-${{ github.ref_name }}
           path: wasm/
 
-      # Deploy to a single canary instance.
-      # Traffic weight of 10% is enforced by the load balancer configuration
-      # referenced in CANARY_INSTANCE_URL / CANARY_LB_BACKEND secrets.
-      # The contract itself is deployed to mainnet RPC — the canary isolation
-      # is at the routing layer, not the contract layer.
-      - name: Deploy canary instance
-        id: canary-deploy
+      # Deploy the new release to the green target. The blue target continues
+      # serving production traffic until the canary gate below promotes green.
+      - name: Deploy green target
+        id: green-deploy
         env:
           STELLAR_SECRET_KEY: ${{ secrets.MAINNET_SECRET_KEY }}
           STELLAR_ADMIN_ADDRESS: ${{ secrets.MAINNET_ADMIN_ADDRESS }}
@@ -356,7 +351,7 @@ jobs:
           export SOROBAN_RPC_URL="https://horizon.stellar.org"
           export SOROBAN_NETWORK_PASSPHRASE="Public Global Stellar Network ; September 2015"
 
-          echo "🐤 Deploying canary instance (10% traffic weight)..."
+          echo "🟢 Deploying green target (parallel to blue, 0% traffic)..."
 
           TOKEN_ID=$(stellar contract deploy \
             --wasm wasm/votechain_token.wasm \
@@ -374,19 +369,64 @@ jobs:
 
           echo "token-id=$TOKEN_ID"           >> "$GITHUB_OUTPUT"
           echo "governance-id=$GOVERNANCE_ID" >> "$GITHUB_OUTPUT"
-          echo "✅ Canary contracts deployed — token=$TOKEN_ID governance=$GOVERNANCE_ID"
+          echo "✅ Green target deployed — token=$TOKEN_ID governance=$GOVERNANCE_ID"
           echo ""
-          echo "ℹ️  Load balancer should be configured to route 10% of traffic to"
-          echo "   the canary instance. Verify CANARY_LB_BACKEND is set correctly."
+          echo "ℹ️  Blue target is still serving 100% of traffic."
+          echo "   Traffic will be shifted to green only after the canary gate passes."
+
+  # ── 5. Canary gate — shift a slice of traffic to green, monitor, auto-revert ──
+  # Shifts 10% of traffic to the green target, monitors error rate and latency
+  # for 10 minutes, and automatically reverts traffic back to blue if the
+  # canary is unhealthy. Only a healthy canary proceeds to the approval gate.
+  canary-gate:
+    name: Canary Gate (10% → green)
+    runs-on: ubuntu-latest
+    needs: [deploy-green, staging-smoke-test]
+    environment:
+      name: canary
+      url: https://stellar.expert
+    outputs:
+      canary-healthy: ${{ steps.monitor.outputs.healthy }}
+      traffic-weight: ${{ steps.shift.outputs.weight }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shift 10% of traffic to green target
+        id: shift
+        env:
+          TRAFFIC_CONTROL_URL: ${{ secrets.TRAFFIC_CONTROL_URL }}
+          TRAFFIC_CONTROL_TOKEN: ${{ secrets.TRAFFIC_CONTROL_TOKEN }}
+          GREEN_TOKEN_ID: ${{ needs.deploy-green.outputs.green-token-id }}
+          GREEN_GOVERNANCE_ID: ${{ needs.deploy-green.outputs.green-governance-id }}
+        run: |
+          set -euo pipefail
+
+          WEIGHT=10
+          echo "weight=$WEIGHT" >> "$GITHUB_OUTPUT"
+
+          if [ -z "${TRAFFIC_CONTROL_URL:-}" ]; then
+            echo "⚠️  TRAFFIC_CONTROL_URL secret not set — skipping traffic shift."
+            echo "   Configure the secret to enable automated canary traffic shifting."
+            exit 0
+          fi
+
+          echo "🔀 Shifting ${WEIGHT}% of traffic to green target..."
+          curl -sf -X POST "${TRAFFIC_CONTROL_URL}/shift" \
+            -H "Authorization: Bearer ${TRAFFIC_CONTROL_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"target\":\"green\",\"weight\":${WEIGHT},\"token_id\":\"${GREEN_TOKEN_ID}\",\"governance_id\":\"${GREEN_GOVERNANCE_ID}\"}"
+          echo "✅ Traffic shifted: green=${WEIGHT}% blue=$((100 - WEIGHT))%"
 
       # Monitor for 10 minutes, sampling the Prometheus metrics every 30 seconds.
-      # Triggers auto-rollback (by failing the job) if:
+      # Triggers auto-revert (traffic back to blue) if:
       #   - error rate (5xx / total) > 1%
       #   - p99 latency > 2x the pre-canary baseline stored in CANARY_BASELINE_P99_MS
       - name: Monitor canary metrics (10 minutes)
         id: monitor
         env:
           PROMETHEUS_URL: ${{ secrets.PROMETHEUS_URL }}
+          TRAFFIC_CONTROL_URL: ${{ secrets.TRAFFIC_CONTROL_URL }}
+          TRAFFIC_CONTROL_TOKEN: ${{ secrets.TRAFFIC_CONTROL_TOKEN }}
           # Baseline p99 latency in milliseconds — set this secret to the
           # steady-state value observed before the canary (e.g., "200").
           CANARY_BASELINE_P99_MS: ${{ secrets.CANARY_BASELINE_P99_MS }}
@@ -398,6 +438,19 @@ jobs:
           MAX_ERROR_RATE=0.01    # 1%
           BASELINE_P99_MS="${CANARY_BASELINE_P99_MS:-500}"
           MAX_P99_MS=$(echo "$BASELINE_P99_MS * 2" | bc)
+
+          revert_traffic() {
+            echo "🔄 Auto-revert: shifting 100% of traffic back to blue target..."
+            if [ -n "${TRAFFIC_CONTROL_URL:-}" ]; then
+              curl -sf -X POST "${TRAFFIC_CONTROL_URL}/shift" \
+                -H "Authorization: Bearer ${TRAFFIC_CONTROL_TOKEN}" \
+                -H "Content-Type: application/json" \
+                -d '{"target":"blue","weight":100}' \
+                || echo "⚠️  Traffic revert request failed — revert manually via TRAFFIC_CONTROL_URL."
+            else
+              echo "⚠️  TRAFFIC_CONTROL_URL not set — revert manually."
+            fi
+          }
 
           echo "🔍 Monitoring canary for ${MONITOR_DURATION}s..."
           echo "   Error rate threshold : ${MAX_ERROR_RATE} (1%)"
@@ -456,11 +509,12 @@ jobs:
           done
 
           if [ "$ROLLBACK" = "true" ]; then
+            revert_traffic
             echo "healthy=false" >> "$GITHUB_OUTPUT"
             echo ""
-            echo "🔄 Auto-rollback: canary failed health checks."
-            echo "   No traffic is being sent to the failing canary contracts."
-            echo "   The full-rollout jobs will be skipped."
+            echo "🔄 Auto-revert complete: canary failed health checks."
+            echo "   Traffic has been returned to the blue target."
+            echo "   The cutover and full-rollout jobs will be skipped."
             exit 1
           fi
 
@@ -468,11 +522,11 @@ jobs:
           echo ""
           echo "✅ Canary monitored for ${MONITOR_DURATION}s — all metrics within thresholds."
 
-  # ── 5. Manual promotion gate — blocks until a reviewer approves ──────────────
+  # ── 6. Manual promotion gate — blocks until a reviewer approves ──────────────
   await-approval:
     name: Await Mainnet Approval
     runs-on: ubuntu-latest
-    needs: [canary-deploy, staging-smoke-test]
+    needs: [canary-gate, staging-smoke-test]
     environment:
       name: mainnet   # <-- GitHub Environment with required reviewers configured
     steps:
@@ -482,13 +536,80 @@ jobs:
           echo "Tag: ${{ github.ref_name }}"
           echo "Commit: ${{ github.sha }}"
           echo ""
-          echo "ℹ️  Staging smoke tests passed and canary was healthy. Proceeding to full rollout."
+          echo "ℹ️  Staging smoke tests passed and canary was healthy. Proceeding to traffic cutover."
 
-  # ── 6. Deploy to mainnet ──────────────────────────────────────────────────────
+  # ── 7. Cut over traffic to green (blue-green promotion) ──────────────────────
+  cutover-traffic:
+    name: Cut Over Traffic to Green
+    runs-on: ubuntu-latest
+    needs: [await-approval, staging-smoke-test]
+    environment:
+      name: mainnet
+      url: https://stellar.expert
+    steps:
+      - name: Shift 100% of traffic to green target
+        env:
+          TRAFFIC_CONTROL_URL: ${{ secrets.TRAFFIC_CONTROL_URL }}
+          TRAFFIC_CONTROL_TOKEN: ${{ secrets.TRAFFIC_CONTROL_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${TRAFFIC_CONTROL_URL:-}" ]; then
+            echo "⚠️  TRAFFIC_CONTROL_URL secret not set — skipping traffic cutover."
+            echo "   Configure the secret to enable automated traffic cutover."
+            exit 0
+          fi
+
+          echo "🔀 Cutting over 100% of traffic to green target..."
+          curl -sf -X POST "${TRAFFIC_CONTROL_URL}/shift" \
+            -H "Authorization: Bearer ${TRAFFIC_CONTROL_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '{"target":"green","weight":100}'
+          echo "✅ Traffic cut over: green=100% blue=0%"
+
+      - name: Verify cutover health
+        env:
+          PROMETHEUS_URL: ${{ secrets.PROMETHEUS_URL }}
+          TRAFFIC_CONTROL_URL: ${{ secrets.TRAFFIC_CONTROL_URL }}
+          TRAFFIC_CONTROL_TOKEN: ${{ secrets.TRAFFIC_CONTROL_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${PROMETHEUS_URL:-}" ]; then
+            echo "⚠️  PROMETHEUS_URL secret not set — skipping post-cutover verification."
+            exit 0
+          fi
+
+          echo "🔍 Verifying post-cutover health..."
+          sleep 60
+
+          ERROR_RATE=$(curl -sf \
+            "${PROMETHEUS_URL}/api/v1/query" \
+            --data-urlencode \
+              'query=sum(rate(votechain_http_requests_total{status=~"5.."}[5m])) / sum(rate(votechain_http_requests_total[5m]))' \
+            | jq -r '.data.result[0].value[1] // "0"')
+
+          echo "   Error rate after cutover: ${ERROR_RATE}"
+
+          if [ "$(echo "$ERROR_RATE > 0.01" | bc -l)" = "1" ]; then
+            echo "❌ Post-cutover error rate ${ERROR_RATE} exceeds 1% — reverting traffic to blue"
+            if [ -n "${TRAFFIC_CONTROL_URL:-}" ]; then
+              curl -sf -X POST "${TRAFFIC_CONTROL_URL}/shift" \
+                -H "Authorization: Bearer ${TRAFFIC_CONTROL_TOKEN}" \
+                -H "Content-Type: application/json" \
+                -d '{"target":"blue","weight":100}' \
+                || echo "⚠️  Traffic revert request failed — revert manually."
+            fi
+            exit 1
+          fi
+
+          echo "✅ Post-cutover health verified."
+
+  # ── 8. Deploy to mainnet ──────────────────────────────────────────────────────
   deploy-mainnet:
     name: Deploy to Mainnet
     runs-on: ubuntu-latest
-    needs: [await-approval, staging-smoke-test]
+    needs: [cutover-traffic, staging-smoke-test]
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.confirm_mainnet == 'deploy-mainnet')
     environment:
       name: mainnet
@@ -602,7 +723,7 @@ jobs:
           echo "Pushing config update to $BASE_BRANCH"
           git push origin "HEAD:refs/heads/${BASE_BRANCH:-main}"
 
-  # ── 7. Create GitHub Release with deployment summary ─────────────────────────
+  # ── 9. Create GitHub Release with deployment summary ─────────────────────────
   create-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
@@ -673,10 +794,12 @@ jobs:
           1. ✅ CI verified green on this commit
           2. ✅ Staging (testnet) deploy and smoke tests passed
           3. ✅ Staging smoke test gate passed (\`scripts/smoke_test_staging.sh\`)
-          4. ✅ Canary deploy healthy (10% traffic, 10-minute monitor)
-          5. ✅ Manual approval gate passed
-          6. ✅ Mainnet deploy successful
-          7. ✅ \`config/mainnet.toml\` updated and committed
-          8. ✅ GitHub Release created (this release)
+          4. ✅ Green target deployed in parallel (blue-green)
+          5. ✅ Canary gate passed (10% traffic, auto-revert on failure)
+          6. ✅ Manual approval gate passed
+          7. ✅ Traffic cut over to green target
+          8. ✅ Mainnet deploy successful
+          9. ✅ \`config/mainnet.toml\` updated and committed
+          10. ✅ GitHub Release created (this release)
 
           See [docs/mainnet-runbook.md](docs/mainnet-runbook.md) for the full runbook."
