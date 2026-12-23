@@ -14,6 +14,27 @@
 
 export type ProposalState = 'Active' | 'Passed' | 'Rejected' | 'Executed' | 'Cancelled';
 
+/** Kinds of governance events surfaced on the governance calendar (#797). */
+export type GovernanceEventType = 'creation' | 'voting-start' | 'voting-end' | 'activation';
+
+/**
+ * A single entry on the governance calendar, derived from indexer-backed
+ * proposal data. `timestamp` is an ISO-8601 string so it can be rendered in
+ * any user-selected time zone.
+ */
+export interface GovernanceEvent {
+  /** Stable identifier, e.g. `${proposalId}:${eventType}` */
+  id: string;
+  /** Proposal this event belongs to; used to link to proposal details. */
+  proposalId: string;
+  eventType: GovernanceEventType;
+  /** ISO-8601 timestamp of the event. */
+  timestamp: string;
+  title: string;
+  /** Current state of the related proposal, used for status filtering. */
+  status: ProposalState;
+}
+
 /**
  * Raw on-chain proposal struct as returned by the Stellar governance contract.
  * Used by the proposals page renderer (proposals.ts).
@@ -55,6 +76,20 @@ export interface VoteRecord {
   viaDelegate?: string | null;
 }
 
+/**
+ * Payload describing a parameter change proposal created via
+ * `create_parameter_change_proposal`. Used to render a before/after diff
+ * on the proposal detail page (#693).
+ */
+export interface ParameterChangePayload {
+  /** Config key that will be updated. */
+  configKey: string;
+  /** Value of the config key before the proposal executes. */
+  currentValue: string;
+  /** Value the config key will be set to once the proposal executes. */
+  proposedValue: string;
+}
+
 export interface Proposal {
   id: string;
   title: string;
@@ -65,10 +100,23 @@ export interface Proposal {
   proposer: string;
   state: ProposalState;
   createdAt: string;
+  /** ISO-8601 timestamp when voting opens; falls back to `createdAt` if absent. */
+  votingStartAt?: string;
+  /** ISO-8601 timestamp when voting closes. */
   endAt: string;
+  /**
+   * ISO-8601 timestamp when a passed parameter change takes effect
+   * (on-chain `execute_after`); absent when not applicable.
+   */
+  activationAt?: string;
   /** Minimum total vote weight required for the proposal to be finalisable. */
   quorum: number;
   votesCount: number;
   totalWeight: number;
   votes: VoteRecord[];
+  /**
+   * Present when this proposal is a parameter change proposal; describes the
+   * config key and its current vs. proposed value (#693).
+   */
+  parameterChange?: ParameterChangePayload | null;
 }

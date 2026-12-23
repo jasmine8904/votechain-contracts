@@ -110,8 +110,55 @@ emitting `admxfer`.
 ### Step 4 — Post-rotation
 
 1. Confirm the `admxfer` event and that an admin-only call signed by the old key now fails.
-2. Revoke / archive old admin key material; update secrets in CI and `config/`.
+2. Revoke old admin key material (see [Revocation Policy](#revocation-policy)); update secrets in CI and `config/`.
 3. Record the rotation (date, tx hashes, operators) in the ops log.
+
+---
+
+## Revocation Policy
+
+Rotated secrets are **revoked**, not merely superseded. A superseded secret that is still
+accepted is a live credential; the policy below bounds how long it may remain usable.
+
+### Grace period
+
+| Secret type | Grace period | Enforcement point |
+|-------------|--------------|-------------------|
+| Admin key (on-chain) | **0 s** — immediate | `accept_admin_transfer` transfers authority atomically; the old admin has no privileges the moment `admxfer` is emitted |
+| Admin key (off-chain material) | **24 h** | Operator revokes / destroys the key material within 24 h of `admxfer` |
+| JWT signing keys | **24 h** | Verifier accepts the previous key id (`kid`) until `rotated_at + 24 h`, then rejects it |
+| API keys | **24 h** | Key store marks the old key `revoked_at = rotated_at + 24 h`; requests after that timestamp are rejected |
+
+The 24-hour grace period exists only so in-flight requests and cached tokens can drain. It is
+the **maximum**, not a target: revoke sooner when no drain is needed.
+
+### Requirement: old keys must fail after the grace period
+
+- After the grace period, any request authenticated with a rotated JWT or API key **must be
+  rejected** (401/403) — not silently downgraded, not accepted with reduced scope.
+- The on-chain admin key has no grace period: an admin-only call signed by the old key must
+  fail immediately after `admxfer`.
+- Revocation is verified, not assumed: see the verification step in the runbook below.
+
+### Revocation step (runbook)
+
+Run after Step 3 (`accept`) succeeds and the `admxfer` event is confirmed:
+
+1. **On-chain admin key** — nothing further to revoke; confirm an admin-only call signed by the
+   old key fails (Step 4.1). Record the failing call in the ops log.
+2. **Off-chain admin key material** — delete the old identity from `stellar keys` on every
+   machine that held it, and remove it from CI secret stores and `config/`. Do this within 24 h.
+3. **JWT signing keys** — publish the new key id, mark the old `kid` as revoked with
+   `revoked_at = rotated_at + 24 h`, and confirm the verifier rejects tokens signed by the old
+   `kid` once that timestamp has passed.
+4. **API keys** — mark the old key revoked in the key store with the same `revoked_at`, and
+   confirm a request using it is rejected after the grace period.
+5. **Verify** — attempt one authenticated call with each old credential after its grace period
+   and confirm it fails. Record the result (date, credential type, outcome) in the ops log.
+
+If any old credential still succeeds after its grace period, treat it as an incident: revoke
+it immediately and escalate per the security incident process.
+=======
 
 ### Rollback
 
@@ -157,5 +204,9 @@ stale nomination is cleared automatically on the next `accept` attempt; simply p
 
 - Use a **48-hour window** (default) for production rotations to allow time for
   verification before the old key is decommissioned.
-- After a successful rotation, **revoke or archive** the old admin key material.
+- After a successful rotation, **revoke** the old admin key material within the 24-hour grace
+  period documented in [Revocation Policy](#revocation-policy); do not leave it merely archived
+  and usable.
+- Confirm old JWT / API keys are rejected after their grace period, and record the check in the
+  ops log.
 - Monitor for `admprop` events on-chain to detect unexpected rotation attempts.

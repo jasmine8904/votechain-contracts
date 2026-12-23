@@ -572,3 +572,96 @@ describe("/keys key rotation", () => {
     }
   });
 });
+
+// ── Secrets-deletion policy: rotated API keys ──────────────────────────────
+
+describe("rotated API key revocation policy", () => {
+  beforeEach(() => {
+    _clearStoreForTesting();
+  });
+
+  it("rejects a revoked (rotated) API key at the auth middleware", async () => {
+    const { rawKey, record } = await createApiKey("rotation-old-dao");
+
+    // Sanity: the key authenticates before revocation.
+    const okReq = makeReq({ headers: { authorization: `Bearer ${rawKey}` } });
+    const okNext = vi.fn();
+    await apiKeyAuth(okReq, makeResWithCtx().res, okNext);
+    expect(okNext).toHaveBeenCalledOnce();
+    expect(okReq.apiKeyId).toBe(record.id);
+
+    // Revoke the rotated key.
+    revokeApiKey(record.id);
+
+    const req = makeReq({ headers: { authorization: `Bearer ${rawKey}` } });
+    const { res, ctx } = makeResWithCtx();
+    const next = vi.fn();
+
+    await apiKeyAuth(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(ctx.status).toBe(401);
+    expect((ctx.body as { error: { code: string } }).error.code).toBe("INVALID_API_KEY");
+  });
+
+  it("continues to authenticate the replacement key after the old key is revoked", async () => {
+    const oldKey = await createApiKey("rotation-pair-dao");
+    const newKey = await createApiKey("rotation-pair-dao");
+
+    revokeApiKey(oldKey.record.id);
+
+    // Old key is rejected.
+    const oldReq = makeReq({ headers: { authorization: `Bearer ${oldKey.rawKey}` } });
+    const oldCtx = makeResWithCtx();
+    const oldNext = vi.fn();
+    await apiKeyAuth(oldReq, oldCtx.res, oldNext);
+    expect(oldNext).not.toHaveBeenCalled();
+    expect(oldCtx.ctx.status).toBe(401);
+
+    // Replacement key still authenticates.
+    const newReq = makeReq({ headers: { authorization: `Bearer ${newKey.rawKey}` } });
+    const newCtx = makeResWithCtx();
+    const newNext = vi.fn();
+    await apiKeyAuth(newReq, newCtx.res, newNext);
+    expect(newNext).toHaveBeenCalledOnce();
+    expect(newReq.apiKeyId).toBe(newKey.record.id);
+    expect(newReq.apiKeyTier).toBe("verified-dao");
+  });
+
+  it("rejects a revoked key even when the grace period has elapsed", async () => {
+    const { rawKey, record } = await createApiKey("rotation-grace-dao");
+    revokeApiKey(record.id);
+
+    const now = Date.now();
+    const spy = vi.spyOn(Date, "now").mockReturnValue(now + 24 * 60 * 60 * 1000);
+    try {
+      const req = makeReq({ headers: { authorization: `Bearer ${rawKey}` } });
+      const { res, ctx } = makeResWithCtx();
+      const next = vi.fn();
+
+      await apiKeyAuth(req, res, next);
+
+      expect(next).not.toHaveBeenCalled();
+      expect(ctx.status).toBe(401);
+      expect((ctx.body as { error: { code: string } }).error.code).toBe("INVALID_API_KEY");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("rejects a revoked key in the apiKeyAuth + abuseDetection pipeline", async () => {
+    const { rawKey, record } = await createApiKey("rotation-pipeline-dao");
+    revokeApiKey(record.id);
+
+    const req = makeReq({ headers: { authorization: `Bearer ${rawKey}` } });
+    const { res, ctx } = makeResWithCtx();
+    const abuseNext = vi.fn();
+
+    await apiKeyAuth(req, res, () => {
+      abuseDetection(req, makeResWithCtx().res, abuseNext);
+    });
+
+    expect(abuseNext).not.toHaveBeenCalled();
+    expect(ctx.status).toBe(401);
+  });
+});

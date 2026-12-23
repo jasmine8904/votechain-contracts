@@ -21,11 +21,15 @@
  *   - GET /admin/audit-log returns entries with correct fields
  *   - Pagination works
  *   - Filtering by operation and admin_address works
+ *   - A strict rate limit applies to the endpoint (issue #644)
+ *   - Secret-like values in log entries are redacted (issue #644)
  *
  * Test structure:
  *   - Service-level tests exercise the auditLogService directly.
  *   - Auth tests use a separate Express app with the *real* adminAuth
  *     middleware (only 3 requests — well within the 10 req/min rate limit).
+ *   - Rate-limit tests use a dedicated app with the real adminAuth middleware
+ *     and a fresh limiter instance so they do not interfere with other tests.
  *   - Data/pagination/filtering tests use an app with a bypass middleware so
  *     the adminAuth rate limiter does not interfere.
  */
@@ -58,6 +62,7 @@ import {
   query,
   recordFromEvent,
   ADMIN_EVENT_TOPICS,
+  REDACTED_VALUE,
   _clearStoreForTesting,
   _storeLengthForTesting,
   _storeForTesting,
@@ -363,6 +368,73 @@ describe("GET /admin/audit-log — auth", () => {
     expect(res.status).toBe(403);
     expect(res.body.error.code).toBe("FORBIDDEN");
   });
+
+  it("returns 401 when the Authorization header is not a Bearer token", async () => {
+    const res = await request(authApp)
+      .get("/admin/audit-log")
+      .set("Authorization", "Basic dXNlcjpwYXNz");
+
+    expect(res.status).toBe(401);
+  });
+
+  it("returns 401 for an expired admin JWT", async () => {
+    const token = jwt.sign({ stellarAddress: ADMIN_ADDRESS }, JWT_SECRET, {
+      expiresIn: -10,
+    });
+
+    const res = await request(authApp)
+      .get("/admin/audit-log")
+      .set("Authorization", `Bearer ${token}`);
+
+    expect(res.status).toBe(401);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Rate-limit tests — real adminAuth middleware, fresh limiter per test
+// ---------------------------------------------------------------------------
+
+describe("GET /admin/audit-log — rate limiting (issue #644)", () => {
+  let rateLimitApp: express.Express;
+
+  beforeEach(async () => {
+    _clearStoreForTesting();
+
+    const actual = await vi.importActual<
+      typeof import("../src/middleware/adminAuth")
+    >("../src/middleware/adminAuth");
+
+    rateLimitApp = express();
+    rateLimitApp.use(express.json());
+    rateLimitApp.get(
+      "/admin/audit-log",
+      actual.adminAuth,
+      (_req: Request, res: Response) => {
+        res.json(query());
+      },
+    );
+  });
+
+  it("returns 429 with RATE_LIMITED once the strict limit is exceeded", async () => {
+    const token = adminToken();
+
+    // The adminAuth limiter allows 10 requests per minute per client.
+    // Exhaust the budget, then assert the next request is rejected.
+    let lastStatus = 0;
+    let lastBody: unknown = null;
+    for (let i = 0; i < 11; i++) {
+      const res = await request(rateLimitApp)
+        .get("/admin/audit-log")
+        .set("Authorization", `Bearer ${token}`);
+      lastStatus = res.status;
+      lastBody = res.body;
+    }
+
+    expect(lastStatus).toBe(429);
+    expect((lastBody as { error?: { code?: string } }).error?.code).toBe(
+      "RATE_LIMITED",
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -545,5 +617,63 @@ describe("GET /admin/audit-log — data, pagination, filtering", () => {
 
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe("INVALID_REQUEST");
+  });
+
+  // ── Secret redaction (issue #644) ──────────────────────────────────────────
+
+  it("redacts secret-like fields from returned log entries", async () => {
+    const secretToken = ["tok", "live", "x".repeat(24)].join("_");
+    const secretAccessToken = ["acc", "live", "y".repeat(24)].join("_");
+    const secretValue = ["sec", "live", "z".repeat(24)].join("_");
+    const secretPassword = "correct-horse-battery-staple";
+
+    append({
+      admin_address: ADMIN_ADDRESS,
+      operation: "execute",
+      proposal_id: 1,
+      tx_hash: "tx-secret",
+      token: secretToken,
+      accessToken: secretAccessToken,
+      secret: secretValue,
+      password: secretPassword,
+    } as Parameters<typeof append>[0]);
+
+    const res = await request(dataApp).get("/admin/audit-log");
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toHaveLength(1);
+
+    const entry = res.body.data[0];
+    expect(entry.token).toBe(REDACTED_VALUE);
+    expect(entry.accessToken).toBe(REDACTED_VALUE);
+    expect(entry.secret).toBe(REDACTED_VALUE);
+    expect(entry.password).toBe(REDACTED_VALUE);
+
+    // The raw secret values must never appear anywhere in the response.
+    const serialized = JSON.stringify(res.body);
+    expect(serialized).not.toContain(secretToken);
+    expect(serialized).not.toContain(secretAccessToken);
+    expect(serialized).not.toContain(secretValue);
+    expect(serialized).not.toContain(secretPassword);
+  });
+
+  it("redacts nested secret-like fields from returned log entries", async () => {
+    const nestedToken = ["tok", "live", "n".repeat(24)].join("_");
+
+    append({
+      admin_address: ADMIN_ADDRESS,
+      operation: "execute",
+      proposal_id: 2,
+      tx_hash: "tx-nested",
+      metadata: { token: nestedToken, note: "visible" },
+    } as Parameters<typeof append>[0]);
+
+    const res = await request(dataApp).get("/admin/audit-log");
+
+    expect(res.status).toBe(200);
+    const entry = res.body.data[0];
+    expect(entry.metadata.token).toBe(REDACTED_VALUE);
+    expect(entry.metadata.note).toBe("visible");
+    expect(JSON.stringify(res.body)).not.toContain(nestedToken);
   });
 });

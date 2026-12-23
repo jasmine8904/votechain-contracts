@@ -26,5 +26,22 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     minify: "esbuild",
+    // The widget must work under a strict nonce-based CSP (no 'unsafe-inline').
+    // The IIFE bundle is loaded as an external script, so no inline script
+    // execution is required. Disable Vite's module preload polyfill and
+    // inline-script injection so the build never emits inline <script> tags.
+    modulePreload: false,
+    cssCodeSplit: false,
+    assetsInlineLimit: 0,
+    rollupOptions: {
+      output: {
+        // Emit a single self-contained IIFE bundle with no dynamic imports
+        // that would require inline script execution or extra network loads.
+        inlineDynamicImports: true,
+      },
+    },
   },
+  // Prevent Vite from injecting inline scripts into the HTML entry (if any).
+  // The widget is consumed as a library bundle, not as an HTML app.
+  appType: "custom",
 });

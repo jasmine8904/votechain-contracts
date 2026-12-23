@@ -53,6 +53,38 @@ export const TIER_LIMITS: Record<ApiKeyTier, TierLimits> = {
 /** Number of leading characters of the raw key kept in plaintext for display. */
 const KEY_PREFIX_LENGTH = 8;
 
+/**
+ * Default grace period (in milliseconds) during which a rotated key's old
+ * material is still accepted. After this window the old key is revoked and
+ * permanently rejected. Overridable via the `API_KEY_ROTATION_GRACE_MS`
+ * environment variable (see SEC-654 / docs/runbooks/rotate-admin.md).
+ */
+export const DEFAULT_ROTATION_GRACE_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+function resolveRotationGraceMs(): number {
+  const raw = process.env.API_KEY_ROTATION_GRACE_MS;
+  if (raw === undefined || raw === "") return DEFAULT_ROTATION_GRACE_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_ROTATION_GRACE_MS;
+  return parsed;
+}
+
+/**
+ * A previously-issued key material that has been superseded by rotation.
+ * It remains verifiable until `revokedAt` (rotation time + grace period),
+ * after which it is rejected and its hash is purged.
+ */
+export interface RetiredKeyMaterial {
+  /** Argon2id hash of the superseded raw key. */
+  argonHash: string;
+  /** First 8 characters of the superseded raw key (for candidate lookup). */
+  keyPrefix: string;
+  /** ISO-8601 timestamp when the key was rotated out. */
+  rotatedAt: string;
+  /** ISO-8601 timestamp after which the old key is revoked and rejected. */
+  revokedAt: string;
+}
+
 export interface ApiKeyRecord {
   /** Opaque ID used to reference the key in management endpoints. */
   id: string;
@@ -70,6 +102,11 @@ export interface ApiKeyRecord {
   rotatedAt: string | null;
   /** ISO-8601 timestamp of revocation, or null if still active. */
   revokedAt: string | null;
+  /**
+   * Superseded key material retained during the rotation grace period.
+   * Entries past their `revokedAt` are purged and rejected.
+   */
+  retiredKeys: RetiredKeyMaterial[];
   /**
    * Whether abuse detection has suspended this key.
    * Suspended keys are rejected with HTTP 403.
@@ -178,6 +215,7 @@ export async function createApiKey(
     createdAt: now,
     rotatedAt: null,
     revokedAt: null,
+    retiredKeys: [],
     suspended: false,
     suspendedAt: null,
   };
@@ -195,8 +233,12 @@ export interface RotateKeyResult {
 }
 
 /**
- * Rotates an existing key: invalidates the old key hash and issues a new one.
- * The old raw key immediately stops working.
+ * Rotates an existing key: issues new key material and retires the old key.
+ *
+ * The superseded key material is retained only for the documented grace
+ * period (`API_KEY_ROTATION_GRACE_MS`, default 24h) so in-flight clients can
+ * finish rolling over. Once the grace period elapses the old key is revoked:
+ * it is rejected by `lookupByRawKey` and its hash is purged from the store.
  *
  * @throws {Error} if the key does not exist or is already revoked.
  */
@@ -205,14 +247,24 @@ export async function rotateApiKey(keyId: string): Promise<RotateKeyResult> {
   if (!record) throw new Error(`API key not found: ${keyId}`);
   if (record.revokedAt) throw new Error(`API key already revoked: ${keyId}`);
 
-  // Remove old prefix entry from index
-  removeFromPrefixIndex(record.keyPrefix, keyId);
+  // Purge any retired material whose grace period has already elapsed.
+  purgeExpiredRetiredKeys(record);
+
+  // Retire the current key material for the grace period.
+  const now = new Date();
+  const graceMs = resolveRotationGraceMs();
+  record.retiredKeys.push({
+    argonHash: record.argonHash,
+    keyPrefix: record.keyPrefix,
+    rotatedAt: now.toISOString(),
+    revokedAt: new Date(now.getTime() + graceMs).toISOString(),
+  });
 
   // Generate new key material
   const rawKey = generateRawKey();
   record.argonHash = await hashKey(rawKey);
   record.keyPrefix = rawKey.slice(0, KEY_PREFIX_LENGTH);
-  record.rotatedAt = new Date().toISOString();
+  record.rotatedAt = now.toISOString();
   // Unsuspend on rotation — gives the DAO a clean slate
   record.suspended = false;
   record.suspendedAt = null;
@@ -221,6 +273,17 @@ export async function rotateApiKey(keyId: string): Promise<RotateKeyResult> {
 
   const { argonHash: _omit, ...view } = record;
   return { record: view, rawKey };
+}
+
+/**
+ * Removes retired key material whose grace period has elapsed. Called
+ * lazily on rotation and lookup so expired hashes do not linger in memory.
+ */
+function purgeExpiredRetiredKeys(record: ApiKeyRecord, nowMs: number = Date.now()): void {
+  if (record.retiredKeys.length === 0) return;
+  record.retiredKeys = record.retiredKeys.filter(
+    (retired) => Date.parse(retired.revokedAt) > nowMs
+  );
 }
 
 /**
@@ -234,6 +297,8 @@ export function revokeApiKey(keyId: string): ApiKeyView {
 
   removeFromPrefixIndex(record.keyPrefix, keyId);
   record.revokedAt = new Date().toISOString();
+  // Revocation is immediate: drop any retired material still in its grace period.
+  record.retiredKeys = [];
 
   const { argonHash: _omit, ...view } = record;
   return view;
@@ -277,18 +342,49 @@ export async function lookupByRawKey(rawKey: string): Promise<ApiKeyRecord | nul
   const candidateIds = prefixIndex.get(prefix);
   if (!candidateIds || candidateIds.size === 0) return null;
 
+  const nowMs = Date.now();
   const candidates = Array.from(candidateIds)
     .map((id) => store.get(id))
     .filter((r): r is ApiKeyRecord => r !== undefined);
 
+  // Purge expired retired material before verification so revoked old keys
+  // can no longer authenticate.
+  for (const record of candidates) {
+    purgeExpiredRetiredKeys(record, nowMs);
+  }
+
+  // Verify against the current key material and any retired material still
+  // inside its grace period. Every candidate is awaited (no short-circuit) to
+  // avoid leaking timing information about which candidate matched.
   const results = await Promise.all(
-    candidates.map(async (record) => ({
-      record,
-      match: await verifyKey(record.argonHash, rawKey),
-    }))
+    candidates.map(async (record) => {
+      const currentMatch = await verifyKey(record.argonHash, rawKey);
+      if (currentMatch) return { record, match: true, retired: false };
+
+      const retiredMatches = await Promise.all(
+        record.retiredKeys.map(async (retired) => ({
+          retired,
+          match: await verifyKey(retired.argonHash, rawKey),
+        }))
+      );
+      const hit = retiredMatches.find((r) => r.match);
+      return { record, match: hit !== undefined, retired: hit !== undefined };
+    })
   );
 
-  return results.find((r) => r.match)?.record ?? null;
+  const matched = results.find((r) => r.match);
+  if (!matched) return null;
+
+  // A key that only matches retired material is accepted during the grace
+  // period, but is never returned as an active record once revoked.
+  if (matched.retired) {
+    const stillValid = matched.record.retiredKeys.some(
+      (retired) => Date.parse(retired.revokedAt) > nowMs
+    );
+    return stillValid ? matched.record : null;
+  }
+
+  return matched.record;
 }
 
 /**
@@ -307,4 +403,15 @@ export function listApiKeys(): ApiKeyView[] {
 export function _clearStoreForTesting(): void {
   store.clear();
   prefixIndex.clear();
+}
+
+/**
+ * Returns the retired (superseded) key material for a record, including
+ * entries whose grace period has elapsed but have not yet been purged.
+ * Admin-only; intended for auditing and tests.
+ */
+export function listRetiredKeys(keyId: string): RetiredKeyMaterial[] {
+  const record = store.get(keyId);
+  if (!record) return [];
+  return record.retiredKeys.map((r) => ({ ...r }));
 }

@@ -1,3 +1,16 @@
+# Dependabot configuration
+#
+# Security-advisory triage policy (see SECURITY.md for the remediation SLA):
+#   * Every Dependabot security update PR is labeled with the `security` label
+#     plus a severity label: `security-critical`, `security-high`,
+#     `security-medium` or `security-low`.
+#   * Critical advisories are routed immediately to the security owner
+#     (`veracindarella`) via `assignees`, and are never batched into a group so
+#     they can be merged without waiting on unrelated bumps.
+#   * High/medium/low advisories are grouped per ecosystem to reduce noise while
+#     still carrying their severity label.
+#   * Remediation SLA: critical = 24h, high = 7 days, medium = 30 days,
+#     low = 90 days (documented in SECURITY.md).
 version: 2
 updates:
   # ── Cargo: workspace root (contracts, fuzz, shared crates) ───────────────────
@@ -9,6 +22,10 @@ updates:
     labels:
       - "dependencies"
       - "security"
+      - "security-critical"
+      - "security-high"
+      - "security-medium"
+      - "security-low"
     assignees:
       - "veracindarella"
     groups:
@@ -16,6 +33,10 @@ updates:
         update-types:
           - "minor"
           - "patch"
+      cargo-security:
+        applies-to: "security-updates"
+        patterns:
+          - "*"
     allow:
       - dependency-type: "all"
 
@@ -27,11 +48,22 @@ updates:
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
+      - "security"
+      - "security-critical"
+      - "security-high"
+      - "security-medium"
+      - "security-low"
+    assignees:
+      - "veracindarella"
     groups:
       cargo-minor-patch:
         update-types:
           - "minor"
           - "patch"
+      cargo-security:
+        applies-to: "security-updates"
+        patterns:
+          - "*"
 
   # ── Cargo: REST API ───────────────────────────────────────────────────────────
   - package-ecosystem: "cargo"
@@ -41,11 +73,22 @@ updates:
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
+      - "security"
+      - "security-critical"
+      - "security-high"
+      - "security-medium"
+      - "security-low"
+    assignees:
+      - "veracindarella"
     groups:
       cargo-minor-patch:
         update-types:
           - "minor"
           - "patch"
+      cargo-security:
+        applies-to: "security-updates"
+        patterns:
+          - "*"
 
   # ── npm: frontend ─────────────────────────────────────────────────────────────
   - package-ecosystem: "npm"
@@ -56,11 +99,22 @@ updates:
     labels:
       - "dependencies"
       - "npm"
+      - "security"
+      - "security-critical"
+      - "security-high"
+      - "security-medium"
+      - "security-low"
+    assignees:
+      - "veracindarella"
     groups:
       npm-minor-patch:
         update-types:
           - "minor"
           - "patch"
+      npm-security:
+        applies-to: "security-updates"
+        patterns:
+          - "*"
 
   # ── npm: backend ──────────────────────────────────────────────────────────────
   - package-ecosystem: "npm"
@@ -71,11 +125,22 @@ updates:
     labels:
       - "dependencies"
       - "npm"
+      - "security"
+      - "security-critical"
+      - "security-high"
+      - "security-medium"
+      - "security-low"
+    assignees:
+      - "veracindarella"
     groups:
       npm-minor-patch:
         update-types:
           - "minor"
           - "patch"
+      npm-security:
+        applies-to: "security-updates"
+        patterns:
+          - "*"
 
   # ── npm: sdk ──────────────────────────────────────────────────────────────────
   - package-ecosystem: "npm"
@@ -86,11 +151,22 @@ updates:
     labels:
       - "dependencies"
       - "npm"
+      - "security"
+      - "security-critical"
+      - "security-high"
+      - "security-medium"
+      - "security-low"
+    assignees:
+      - "veracindarella"
     groups:
       npm-minor-patch:
         update-types:
           - "minor"
           - "patch"
+      npm-security:
+        applies-to: "security-updates"
+        patterns:
+          - "*"
 
   # ── npm: bots/governance-alerts ───────────────────────────────────────────────
   - package-ecosystem: "npm"
@@ -101,11 +177,22 @@ updates:
     labels:
       - "dependencies"
       - "npm"
+      - "security"
+      - "security-critical"
+      - "security-high"
+      - "security-medium"
+      - "security-low"
+    assignees:
+      - "veracindarella"
     groups:
       npm-minor-patch:
         update-types:
           - "minor"
           - "patch"
+      npm-security:
+        applies-to: "security-updates"
+        patterns:
+          - "*"
 
   # ── GitHub Actions ────────────────────────────────────────────────────────────
   # Auto-update pinned GitHub Actions SHAs. Dependabot opens grouped PRs to
@@ -119,6 +206,13 @@ updates:
     labels:
       - "dependencies"
       - "ci"
+      - "security"
+      - "security-critical"
+      - "security-high"
+      - "security-medium"
+      - "security-low"
+    assignees:
+      - "veracindarella"
     groups:
       # Batch all first-party GitHub Actions (actions/*) into one PR.
       github-actions-official:
@@ -130,6 +224,10 @@ updates:
           - "*"
         exclude-patterns:
           - "actions/*"
+      github-actions-security:
+        applies-to: "security-updates"
+        patterns:
+          - "*"
 
   # Keep pinned image tags and SHA digests current in Dockerfiles.
   - package-ecosystem: "docker"
@@ -140,6 +238,18 @@ updates:
     labels:
       - "dependencies"
       - "docker"
+      - "security"
+      - "security-critical"
+      - "security-high"
+      - "security-medium"
+      - "security-low"
+    assignees:
+      - "veracindarella"
+    groups:
+      docker-security:
+        applies-to: "security-updates"
+        patterns:
+          - "*"
 
   # Docker Compose has its own Dependabot ecosystem.
   - package-ecosystem: "docker-compose"
@@ -150,3 +260,40 @@ updates:
     labels:
       - "dependencies"
       - "docker"
+      - "security"
+      - "security-critical"
+      - "security-high"
+      - "security-medium"
+      - "security-low"
+    assignees:
+      - "veracindarella"
+    groups:
+      docker-compose-security:
+        applies-to: "security-updates"
+        patterns:
+          - "*"
+
+  # ── Stellar quickstart image ──────────────────────────────────────────────────
+  # The local dev stack pins stellar/quickstart to an explicit version (see
+  # docker-compose.yml and docs/runbooks/quickstart-upgrade.md). Dependabot
+  # opens a PR whenever a newer quickstart tag is published so the pin never
+  # drifts silently. Bumps are grouped into a single PR per run.
+  - package-ecosystem: "docker-compose"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    labels:
+      - "dependencies"
+      - "docker"
+      - "stellar-quickstart"
+    allow:
+      - dependency-name: "stellar/quickstart"
+    groups:
+      stellar-quickstart:
+        patterns:
+          - "stellar/quickstart"
+        update-types:
+          - "minor"
+          - "patch"

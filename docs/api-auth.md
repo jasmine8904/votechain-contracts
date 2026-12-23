@@ -2,15 +2,19 @@
 
 VoteChain's backend API exposes a small number of **admin-only endpoints** that can mutate server state (e.g. invalidating the Redis cache after new on-chain events). These endpoints are protected by JWT-based authentication and per-IP rate limiting.
 
+> **New to the API?** Start with the [API Integrator Guide](./api-integrator-guide.md) for a worked end-to-end example (create an API key, call `/api/proposals`, handle `429`). This page is the reference for the authentication mechanisms themselves.
+
 ---
 
 ## Table of Contents
 
 - [Overview](#overview)
+- [Authentication Mechanisms](#authentication-mechanisms)
 - [Environment Variables](#environment-variables)
 - [Obtaining an Admin JWT](#obtaining-an-admin-jwt)
 - [Protected Endpoints](#protected-endpoints)
 - [Rate Limits](#rate-limits)
+- [Rate-Limit Headers](#rate-limit-headers)
 - [Error Responses](#error-responses)
 - [Example curl Commands](#example-curl-commands)
 
@@ -25,6 +29,24 @@ Authorization: Bearer <jwt>
 ```
 
 The JWT is verified using HMAC-SHA256 against the `ADMIN_JWT_SECRET` environment variable. Its payload must contain a `stellarAddress` field that matches the `ADMIN_STELLAR_ADDRESS` environment variable — this ties the API-level admin to the same address that holds privileged access on-chain.
+
+---
+
+## Authentication Mechanisms
+
+Two credential types share the same `Authorization: Bearer <credential>` header. The server inspects the credential and applies the matching verification path:
+
+| Credential | Header form | Used for | Verified against |
+|------------|-------------|----------|------------------|
+| **API key** | `Authorization: Bearer <api-key>` | Public read endpoints (`/api/proposals`, `/api/proposals/:id`, `/api/metrics/cache`) | Stored API-key records (see [Integrator Guide](./api-integrator-guide.md#1-create-an-api-key)) |
+| **Admin JWT** | `Authorization: Bearer <jwt>` | Admin endpoints (`POST /api/proposals/invalidate`) | `ADMIN_JWT_SECRET` + `ADMIN_STELLAR_ADDRESS` |
+
+Notes:
+
+- Public endpoints work **without** any credential, but sending an API key raises your per-key quota and lets the server attribute requests to your integration.
+- An API key is **not** accepted on admin endpoints, and an admin JWT is **not** a substitute for an API key on public endpoints.
+- Never send both credentials in one request; use one `Authorization` header per call.
+- API keys are opaque strings issued by the key-creation flow described in the [Integrator Guide](./api-integrator-guide.md). Treat them like passwords: store them in a secret manager, never in client-side code or version control.
 
 ---
 
@@ -80,10 +102,10 @@ npx jwt-cli sign \
 
 | Method | Path                    | Auth Required | Description                                         |
 |--------|-------------------------|:-------------:|-----------------------------------------------------|
-| `POST` | `/api/proposals/invalidate` | ✅ Yes    | Invalidate the Redis proposal cache (by id or all)  |
-| `GET`  | `/api/proposals`            | ❌ No     | List proposals (public, cached 30 s)                |
-| `GET`  | `/api/proposals/:id`        | ❌ No     | Get a single proposal (public, cached 10 s)         |
-| `GET`  | `/api/metrics/cache`        | ❌ No     | Cache hit/miss metrics (public)                     |
+| `POST` | `/api/proposals/invalidate` | ✅ Admin JWT | Invalidate the Redis proposal cache (by id or all)  |
+| `GET`  | `/api/proposals`            | ❌ No (API key optional) | List proposals (public, cached 30 s)    |
+| `GET`  | `/api/proposals/:id`        | ❌ No (API key optional) | Get a single proposal (public, cached 10 s) |
+| `GET`  | `/api/metrics/cache`        | ❌ No (API key optional) | Cache hit/miss metrics (public)         |
 | `GET`  | `/health`                   | ❌ No     | Liveness probe (public)                             |
 | `GET`  | `/ready`                    | ❌ No     | Readiness probe (public)                            |
 
@@ -97,9 +119,30 @@ Admin endpoints enforce an **in-memory per-IP rate limit**:
 |-------------|------------|-------|
 | 10 requests | 60 seconds | Per IP address |
 
-The counter resets automatically after the 60-second window expires. There is no header advertising remaining quota — if you exceed the limit you will receive a `429` response (see below).
+The counter resets automatically after the 60-second window expires. If you exceed the limit you will receive a `429` response (see below).
+
+Public read endpoints are rate limited per API key (when a key is supplied) or per IP address (when no key is supplied).
 
 > **Note:** The rate limiter is in-memory and resets on server restart. For multi-instance deployments, consider replacing it with a Redis-backed rate limiter.
+
+---
+
+## Rate-Limit Headers
+
+Every rate-limited response (success or `429`) carries the following headers so clients can back off proactively:
+
+| Header                  | Example | Meaning                                                        |
+|-------------------------|---------|----------------------------------------------------------------|
+| `X-RateLimit-Limit`     | `10`    | Maximum requests allowed in the current window                  |
+| `X-RateLimit-Remaining` | `7`     | Requests remaining in the current window                        |
+| `X-RateLimit-Reset`     | `1717171200` | Unix timestamp (seconds) when the window resets            |
+| `Retry-After`           | `42`    | Present on `429` only — seconds to wait before retrying         |
+
+Recommended client behavior on `429`:
+
+1. Read `Retry-After` (fall back to `X-RateLimit-Reset - now` if absent).
+2. Sleep for that many seconds, then retry with exponential backoff and jitter.
+3. Cap retries (e.g. 3 attempts) and surface the error if the cap is reached.
 
 ---
 
@@ -122,7 +165,7 @@ All error responses share a consistent shape:
 | `401`       | `UNAUTHORIZED`   | No `Authorization` header was provided                   |
 | `401`       | `INVALID_TOKEN`  | JWT is malformed, uses the wrong secret, or has expired  |
 | `403`       | `FORBIDDEN`      | JWT is valid but `stellarAddress` ≠ `ADMIN_STELLAR_ADDRESS` |
-| `429`       | `RATE_LIMITED`   | More than 10 requests in the last 60 seconds from this IP |
+| `429`       | `RATE_LIMITED`   | More than 10 requests in the last 60 seconds from this IP (or API key) |
 
 ---
 
@@ -208,6 +251,32 @@ curl -X POST http://localhost:3001/api/proposals/invalidate \
   "error": {
     "code": "FORBIDDEN",
     "message": "Caller is not the on-chain admin",
+    "details": []
+  }
+}
+```
+
+---
+
+### Rate limited (429)
+
+```bash
+for i in $(seq 1 12); do
+  curl -s -o /dev/null -w "%{http_code}\n" \
+    -X POST http://localhost:3001/api/proposals/invalidate \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{}'
+done
+```
+
+The 11th and 12th calls return `429` with a `Retry-After` header:
+
+```json
+{
+  "error": {
+    "code": "RATE_LIMITED",
+    "message": "Too many requests, please try again later",
     "details": []
   }
 }

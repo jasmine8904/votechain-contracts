@@ -10,3 +10,14 @@ providers:
     allowUiUpdates: true
     options:
       path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false
+      # The file provider loads every *.json dashboard in `path`, so both
+      # votechain-backend.json and indexer.json are provisioned automatically.
+      # Explicit entries below document the expected dashboards and keep
+      # provisioning deterministic if the provider is switched to a list-based
+      # configuration.
+      dashboards:
+        - name: votechain-backend
+          path: /var/lib/grafana/dashboards/votechain-backend.json
+        - name: indexer
+          path: /var/lib/grafana/dashboards/indexer.json

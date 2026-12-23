@@ -29,3 +29,15 @@ scrape_configs:
       - targets: ["backend:3001"]
         labels:
           service: "votechain-backend"
+
+  # Synthetic "test" job used to validate alerting rules (e.g. the indexer lag
+  # alert, #586). Point this at a small exporter that exposes
+  # `votechain_indexer_lag_ledgers` so the alert can be triggered on demand.
+  # See docs/observability.md#indexer-lag-runbook for the validation procedure.
+  - job_name: "votechain-alert-test"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["alert-test-exporter:9101"]
+        labels:
+          service: "votechain-alert-test"
+          env: "test"

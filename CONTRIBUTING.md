@@ -17,6 +17,8 @@ Thank you for contributing! VoteChain is an open-source governance protocol buil
 - [Pull Request Process](#pull-request-process)
 - [Code Review Expectations](#code-review-expectations)
 - [Documenting Security Findings](#documenting-security-findings)
+- [Security Regression Tests](#security-regression-tests)
+- [Flaky Tests: Quarantine and Retry Policy](#flaky-tests-quarantine-and-retry-policy)
 - [Reporting Bugs](#reporting-bugs)
 - [License](#license)
 
@@ -178,6 +180,7 @@ The `main` branch is protected. These rules are enforced via GitHub branch prote
 The following CI jobs must pass before a PR can be merged:
 
 - `test` — full test suite (`make test`)
+- `security-regression` — security regression suite (`cargo test security_regression_tests`)
 - `fmt-check` — formatting check (`make fmt-check`)
 - `lint` — Clippy warnings-as-errors (`make lint`)
 - `audit` — dependency vulnerability scan (`cargo audit`)
@@ -195,7 +198,7 @@ To apply or update these rules on GitHub:
      - ✅ **Dismiss stale pull request approvals when new commits are pushed**
    - ✅ **Require status checks to pass before merging**
      - ✅ **Require branches to be up to date before merging**
-     - Add the status checks: `test`, `fmt-check`, `lint`, `audit`
+     - Add the status checks: `test`, `security-regression`, `fmt-check`, `lint`, `audit`
    - ✅ **Do not allow bypassing the above settings**
    - ❌ Leave **Allow force pushes** unchecked
    - ❌ Leave **Allow deletions** unchecked
@@ -439,6 +442,9 @@ A CI check warns when a PR adds a new function larger than 50 lines to `contract
 - [ ] `make fmt` run locally
 - [ ] `make test` passes
 - [ ] `make lint` passes
+- [ ] `cargo test security_regression_tests` passes
+- [ ] Security-relevant changes extend `security_regression_tests.rs` (see [Security Regression Tests](#security-regression-tests))
+- [ ] Any new flaky test is quarantined in `.github/flaky-tests.yml` with an owner and deadline
 - [ ] Events emitted for every state-changing operation
 - [ ] New public functions have tests
 - [ ] `README.md` updated if observable behaviour changed
@@ -497,6 +503,156 @@ disclosure:
 Use the template for new SEC records and keep existing records' shared metadata
 consistent with it when updating them.
 
+---
+
+## Security Regression Tests
+
+Every fixed security issue must be locked in by a regression test so it can
+never silently return. These tests live in a dedicated suite that runs as a
+**required CI job** — a failing security regression test blocks merge.
+
+### Where the tests live
+
+| Crate | File |
+| ----- | ---- |
+| `votechain-governance` | `contracts/governance/src/security_regression_tests.rs` |
+| `votechain-token` | `contracts/token/src/security_regression_tests.rs` |
+
+The module is declared from the crate's `lib.rs` (or `test.rs`) under
+`#[cfg(test)]`. Keep security regression tests out of the general unit-test
+files so the suite can be run and reviewed in isolation.
+
+### Convention: one block per documented vulnerability
+
+Each documented vulnerability gets **exactly one clearly delimited block** in
+`security_regression_tests.rs`, in this shape:
+
+```rust
+// ---------------------------------------------------------------------------
+// SEC-NNN: <short title of the vulnerability>
+// Regression test for the fix in <PR / commit reference>.
+// ---------------------------------------------------------------------------
+#[test]
+fn sec_nnn_<short_description>() {
+    // Arrange: reproduce the exact pre-fix conditions.
+    // Act: perform the operation that used to be exploitable.
+    // Assert: the exploit is rejected / the invariant holds.
+}
+```
+
+Rules:
+
+- The block header must reference the matching `SEC-NNN` record in
+  `docs/security/` (see [Documenting Security Findings](#documenting-security-findings)).
+- The test name is prefixed with `sec_nnn_` so failures are immediately
+  traceable to a finding.
+- Reproduce the **original** attack or edge case — do not just re-test the
+  happy path of the new code.
+- Assert on the specific error variant or state invariant that the fix
+  guarantees, not merely that the call did not panic.
+- Do not delete or weaken an existing block; if a fix changes behaviour,
+  update the block and explain why in the PR description.
+
+### Running the suite locally
+
+```bash
+# Run the security regression suite for all crates
+cargo test security_regression_tests
+
+# Run it for a single crate
+cargo test -p votechain-governance security_regression_tests
+cargo test -p votechain-token security_regression_tests
+
+# Run a single regression test
+cargo test sec_nnn_short_description
+```
+
+The same command is executed by the `security-regression` job in
+`.github/workflows/ci.yml`, which is a required status check on `main`.
+
+### Reviewer guidance
+
+Reviewers **must** require an extension to `security_regression_tests.rs`
+whenever a PR touches security-relevant code, including:
+
+- authentication / authorization checks (admin, role, signer validation)
+- initialization and re-initialization guards
+- arithmetic that affects balances, vote weights, or quorum thresholds
+- storage key handling, TTL/expiry logic, or cross-contract calls
+- input validation on public contract entry points
+
+If a PR changes such code without adding or updating a regression test block,
+request the test before approving. If the change genuinely cannot be exercised
+by a regression test, ask the author to justify that in the PR description.
+
+---
+
+## Flaky Tests: Quarantine and Retry Policy
+
+Tests that fail intermittently without a code change are **flaky**. They erode
+trust in CI, so VoteChain handles them explicitly rather than ignoring red
+builds.
+
+### Retry policy
+
+CI retries genuinely transient test failures **once**. A test that fails on the
+first attempt and passes on the retry is reported as a flaky failure in the job
+summary so it is visible, not hidden. A test that fails both attempts fails the
+job as usual.
+
+Retries are only for transient infrastructure noise (network, runner
+scheduling, timeouts). They are **not** a way to mask a real bug — if a test
+fails on retry, fix it or quarantine it.
+
+### Quarantine manifest
+
+Known-flaky tests are recorded in `.github/flaky-tests.yml` at the repository
+root. Each entry requires an **owner** and a **fix deadline**:
+
+```yaml
+# .github/flaky-tests.yml
+quarantined:
+  - test: test_concurrent_vote_settlement
+    crate: votechain-governance
+    owner: "@alice"
+    deadline: "2025-09-30"
+    issue: "#612"
+    reason: "Intermittent ledger timestamp ordering under parallel test runs"
+```
+
+| Field | Required | Description |
+| ----- | -------- | ----------- |
+| `test` | ✅ | Exact test function name |
+| `crate` | ✅ | Cargo package the test belongs to |
+| `owner` | ✅ | GitHub handle of the person responsible for fixing it |
+| `deadline` | ✅ | ISO date (`YYYY-MM-DD`) by which the test must be fixed or removed |
+| `issue` | ✅ | Tracking issue number for the backlog item |
+| `reason` | ✅ | One-line description of the observed flakiness |
+
+### Adding a quarantine entry
+
+1. Open (or find) a tracking issue describing the flakiness.
+2. Add an entry to `.github/flaky-tests.yml` with an owner and a deadline no
+   more than **30 days** out.
+3. In the same PR, mark the test `#[ignore]` with a comment pointing at the
+   manifest entry, or leave it enabled if the retry policy is sufficient —
+   state which in the PR description.
+4. CI reports every quarantined test as a **backlog item** in the job summary
+   and fails the job if any entry is past its `deadline`.
+
+### Removing a quarantine entry
+
+Once the underlying cause is fixed:
+
+1. Remove the entry from `.github/flaky-tests.yml`.
+2. Remove the `#[ignore]` attribute (if present) and confirm the test passes
+   reliably across several CI runs.
+3. Close the tracking issue and reference it in the PR.
+
+Quarantine is a temporary state, not a permanent home. Entries past their
+deadline are treated as CI failures until they are fixed or the deadline is
+explicitly renegotiated with a maintainer.
+
 ## Reporting Bugs
 
 **Security vulnerabilities** — do **not** open a public issue. Follow the responsible disclosure process in [SECURITY.md](SECURITY.md).
@@ -547,4 +703,35 @@ git diff contracts/*/test_snapshots/
 
 Commit the updated JSON files together with your code change so reviewers can
 see exactly what the event shape change looks like.
+
+## Updating visual regression baselines
+
+Visual regression tests in `frontend/e2e/visual-regression.spec.ts` compare
+rendered screenshots against committed PNG baselines in
+`frontend/e2e/snapshots/`. CI fails when the rendered output differs from the
+baseline.
+
+### When to update
+
+Update baselines when you intentionally change the UI — layout, colour,
+component redesign, or any other deliberate visual modification. **Never** run
+this workflow to silence an unexpected failure — investigate the root cause
+first.
+
+### How to trigger
+
+1. Go to **GitHub Actions → Update Visual Regression Baselines**.
+2. Click **Run workflow**.
+3. Choose the target `browser` (default: `chromium`). If your change affects
+   all browsers, run the workflow three times — once per browser.
+
+The workflow re-runs the visual regression spec with `--update-snapshots`,
+commits the updated PNGs with the message
+`chore(visual): update visual regression baselines [skip ci]`, and pushes them
+back to your branch automatically.
+
+### Reviewing the diff
+
+Once the workflow completes, review the snapshot diff in your pull request to
+confirm that only the pixels you intended to change were affected.
 

@@ -14,6 +14,19 @@
 
 import type { Proposal } from './types';
 
+export type GovernanceEventType = 'creation' | 'voting-start' | 'voting-end' | 'activation';
+
+export interface GovernanceCalendarEvent {
+  id: string;
+  proposalId: string;
+  proposalTitle: string;
+  type: GovernanceEventType;
+  /** ISO-8601 timestamp (UTC) used for time zone aware rendering. */
+  timestamp: string;
+  status: Proposal['state'];
+  description: string;
+}
+
 export const sampleProposals: Proposal[] = [
   {
     id: 'P-101',
@@ -84,5 +97,161 @@ export const sampleProposals: Proposal[] = [
     votes: [
       { address: 'GCFX4Q...', type: 'Abstain', weight: 140, votedAt: '2025-11-22' }
     ]
+  }
+];
+
+export const sampleGovernanceEvents: GovernanceCalendarEvent[] = [
+  {
+    id: 'P-101-creation',
+    proposalId: 'P-101',
+    proposalTitle: 'Launch cross-chain governance module',
+    type: 'creation',
+    timestamp: '2026-04-10T09:00:00Z',
+    status: 'Active',
+    description: 'Proposal P-101 submitted for review.'
+  },
+  {
+    id: 'P-101-voting-start',
+    proposalId: 'P-101',
+    proposalTitle: 'Launch cross-chain governance module',
+    type: 'voting-start',
+    timestamp: '2026-04-12T00:00:00Z',
+    status: 'Active',
+    description: 'Voting opens for proposal P-101.'
+  },
+  {
+    id: 'P-101-voting-end',
+    proposalId: 'P-101',
+    proposalTitle: 'Launch cross-chain governance module',
+    type: 'voting-end',
+    timestamp: '2026-05-08T23:59:59Z',
+    status: 'Active',
+    description: 'Voting closes for proposal P-101.'
+  },
+  {
+    id: 'P-102-creation',
+    proposalId: 'P-102',
+    proposalTitle: 'Reduce proposal quorum threshold',
+    type: 'creation',
+    timestamp: '2026-02-02T10:30:00Z',
+    status: 'Passed',
+    description: 'Proposal P-102 submitted for review.'
+  },
+  {
+    id: 'P-102-voting-start',
+    proposalId: 'P-102',
+    proposalTitle: 'Reduce proposal quorum threshold',
+    type: 'voting-start',
+    timestamp: '2026-02-04T00:00:00Z',
+    status: 'Passed',
+    description: 'Voting opens for proposal P-102.'
+  },
+  {
+    id: 'P-102-voting-end',
+    proposalId: 'P-102',
+    proposalTitle: 'Reduce proposal quorum threshold',
+    type: 'voting-end',
+    timestamp: '2026-02-20T23:59:59Z',
+    status: 'Passed',
+    description: 'Voting closes for proposal P-102.'
+  },
+  {
+    id: 'P-102-activation',
+    proposalId: 'P-102',
+    proposalTitle: 'Reduce proposal quorum threshold',
+    type: 'activation',
+    timestamp: '2026-02-27T00:00:00Z',
+    status: 'Passed',
+    description: 'Parameter change from P-102 takes effect.'
+  },
+  {
+    id: 'P-103-creation',
+    proposalId: 'P-103',
+    proposalTitle: 'Add vote delegation support',
+    type: 'creation',
+    timestamp: '2026-01-15T08:15:00Z',
+    status: 'Rejected',
+    description: 'Proposal P-103 submitted for review.'
+  },
+  {
+    id: 'P-103-voting-start',
+    proposalId: 'P-103',
+    proposalTitle: 'Add vote delegation support',
+    type: 'voting-start',
+    timestamp: '2026-01-17T00:00:00Z',
+    status: 'Rejected',
+    description: 'Voting opens for proposal P-103.'
+  },
+  {
+    id: 'P-103-voting-end',
+    proposalId: 'P-103',
+    proposalTitle: 'Add vote delegation support',
+    type: 'voting-end',
+    timestamp: '2026-02-01T23:59:59Z',
+    status: 'Rejected',
+    description: 'Voting closes for proposal P-103.'
+  },
+  {
+    id: 'P-104-creation',
+    proposalId: 'P-104',
+    proposalTitle: 'Enable finalized execution notifications',
+    type: 'creation',
+    timestamp: '2025-12-05T11:00:00Z',
+    status: 'Executed',
+    description: 'Proposal P-104 submitted for review.'
+  },
+  {
+    id: 'P-104-voting-start',
+    proposalId: 'P-104',
+    proposalTitle: 'Enable finalized execution notifications',
+    type: 'voting-start',
+    timestamp: '2025-12-07T00:00:00Z',
+    status: 'Executed',
+    description: 'Voting opens for proposal P-104.'
+  },
+  {
+    id: 'P-104-voting-end',
+    proposalId: 'P-104',
+    proposalTitle: 'Enable finalized execution notifications',
+    type: 'voting-end',
+    timestamp: '2025-12-25T23:59:59Z',
+    status: 'Executed',
+    description: 'Voting closes for proposal P-104.'
+  },
+  {
+    id: 'P-104-activation',
+    proposalId: 'P-104',
+    proposalTitle: 'Enable finalized execution notifications',
+    type: 'activation',
+    timestamp: '2026-01-02T00:00:00Z',
+    status: 'Executed',
+    description: 'Executed proposal P-104 is activated on-chain.'
+  },
+  {
+    id: 'P-105-creation',
+    proposalId: 'P-105',
+    proposalTitle: 'Improve token minting authorisation flow',
+    type: 'creation',
+    timestamp: '2025-11-20T13:45:00Z',
+    status: 'Cancelled',
+    description: 'Proposal P-105 submitted for review.'
+  },
+  {
+    id: 'P-105-voting-start',
+    proposalId: 'P-105',
+    proposalTitle: 'Improve token minting authorisation flow',
+    type: 'voting-start',
+    timestamp: '2025-11-22T00:00:00Z',
+    status: 'Cancelled',
+    description: 'Voting opens for proposal P-105.'
+  },
+  {
+    id: 'P-105-voting-end',
+    proposalId: 'P-105',
+    proposalTitle: 'Improve token minting authorisation flow',
+    type: 'voting-end',
+    timestamp: '2025-12-10T23:59:59Z',
+    status: 'Cancelled',
+    description: 'Voting closes for proposal P-105.'
   }
 ];

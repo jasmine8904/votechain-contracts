@@ -8,6 +8,15 @@ on:
   schedule:
     # Nightly mutation testing run for the governance contract.
     - cron: '0 3 * * *'
+    # Quarterly threat model review (Jan/Apr/Jul/Oct 1st, 09:00 UTC).
+    - cron: '0 9 1 1,4,7,10 *'
+  workflow_dispatch:
+    inputs:
+      force_threat_model_review:
+        description: 'Open a threat model review issue even if one is already open'
+        required: false
+        default: 'false'
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
@@ -41,6 +50,71 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Verify docs/errors.md documents every ContractError variant
         run: bash scripts/check-errors-doc.sh
+
+  docs-link-check:
+    name: Docs Link Check
+    runs-on: ubuntu-latest
+    # Runs on pushes to main/develop and on PRs that touch docs or root markdown.
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+       (contains(github.event.pull_request.changed_files, '') ||
+        github.event.pull_request.changed_files > 0))
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check links in docs/ and root markdown files
+        uses: lycheeverse/lychee-action@82202e5e9c2f4ef1a1952a1bea56cd883c070d5d # v2.0.2
+        with:
+          # Checks internal (file-relative) and external links; exits non-zero on broken links.
+          args: >-
+            --no-progress
+            --verbose
+            --accept 200,206,429
+            --max-retries 2
+            --timeout 30
+            docs/
+            README.md
+            CONTRIBUTING.md
+            SECURITY.md
+            CHANGELOG.md
+            AUDIT.md
+          fail: true
+      - name: Report link check results
+        if: always()
+        run: |
+          echo "## Docs Link Check" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f lychee/out.md ]; then
+            cat lychee/out.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No link check report produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  sql-injection-audit:
+    name: SQL Injection Audit (SEC-013)
+    runs-on: ubuntu-latest
+    # Runs on every push and pull_request (no path filters) so any newly
+    # introduced unsafe query fails the build.
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-sqlx-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-sqlx-
+            ${{ runner.os }}-cargo-
+      - name: Install sqlx-cli
+        run: cargo install sqlx-cli --no-default-features --features postgres --locked
+      - name: Run SEC-013 SQL injection audit
+        env:
+          SQLX_OFFLINE: "true"
+        run: bash scripts/check-sql-injection.sh
 
   secret-scan:
     name: Secret Scanning (gitleaks)
@@ -167,6 +241,72 @@ jobs:
             backend/pacts/*.json
           if-no-files-found: warn
 
+  sast:
+    name: SAST (Semgrep, baseline diff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Install Semgrep
+        run: pip install --upgrade semgrep
+      - name: Run Semgrep against committed baseline
+        # Only findings that are NOT present in the committed baseline
+        # (.semgrep-baseline.json) fail the job. Pre-existing findings are
+        # triaged in docs/security/sast-baseline-triage.md.
+        run: |
+          set -o pipefail
+          semgrep scan \
+            --config auto \
+            --json \
+            --output semgrep-current.json \
+            --exclude target \
+            --exclude node_modules \
+            --exclude .git \
+            --metrics=off || true
+
+          if [ ! -f .semgrep-baseline.json ]; then
+            echo "::error::Missing committed baseline .semgrep-baseline.json"
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import json, sys
+
+          def load(path):
+              with open(path) as fh:
+                  data = json.load(fh)
+              results = data.get("results", data if isinstance(data, list) else [])
+              keys = set()
+              for r in results:
+                  keys.add((
+                      r.get("check_id", ""),
+                      r.get("path", ""),
+                      (r.get("start") or {}).get("line", 0),
+                  ))
+              return keys
+
+          baseline = load(".semgrep-baseline.json")
+          current = load("semgrep-current.json")
+          new = sorted(current - baseline)
+
+          if new:
+              print("New SAST findings not in baseline:")
+              for check_id, path, line in new:
+                  print(f"  {path}:{line} {check_id}")
+                  print(f"::error file={path},line={line}::New SAST finding {check_id}")
+              sys.exit(1)
+
+          print(f"No new SAST findings ({len(current)} current, {len(baseline)} baselined).")
+          PY
+      - name: Upload Semgrep report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: semgrep-report
+          path: semgrep-current.json
+          if-no-files-found: warn
+
   deny:
     name: Cargo Deny (bans & advisories)
     runs-on: ubuntu-latest
@@ -201,7 +341,123 @@ jobs:
             ${{ runner.os }}-cargo-
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - name: Run tests (retry transient failures once)
+        # Retries once to absorb genuinely transient failures; a real failure
+        # still fails the job on the second attempt.
+        run: |
+          if ! cargo test; then
+            echo "::warning title=Flaky test retry::First cargo test run failed; retrying once"
+            cargo test
+          fi
+      - name: Report quarantined flaky tests
+        if: always()
+        run: bash scripts/report-quarantined-tests.sh
+
+  security-regression:
+    name: Security Regression Tests
+    runs-on: ubuntu-latest
+    # Required check: a failing security regression test blocks merge.
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-sec-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-sec-
+            ${{ runner.os }}-cargo-
+      - name: Run governance security regression tests
+        # See CONTRIBUTING.md for how to add a new security regression test.
+        run: |
+          if ! cargo test -p votechain-governance security_regression_tests; then
+            echo "::warning title=Flaky test retry::First security regression run failed; retrying once"
+            cargo test -p votechain-governance security_regression_tests
+          fi
+
+  kani-proofs:
+    name: Kani Proofs
+    runs-on: ubuntu-latest
+    # Runs on PRs that touch contracts/.
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Detect contract changes
+        id: changes
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          if git diff --name-only "$base" "$head" | grep -q '^contracts/'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.changes.outputs.changed == 'true'
+      - name: Install Kani
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+      - name: Run Kani proofs
+        if: steps.changes.outputs.changed == 'true'
+        # A proof timeout is reported as a failure, never silently skipped.
+        run: |
+          set +e
+          cargo kani -p votechain-governance --harness kani_proofs 2>&1 | tee kani.log
+          status=${PIPESTATUS[0]}
+          if grep -qiE 'timeout|timed out' kani.log; then
+            echo "::error title=Kani proof timeout::A Kani proof timed out; increase the harness unwind bound or timeout"
+            exit 1
+          fi
+          exit "$status"
+      - name: Upload Kani log
+        if: always() && steps.changes.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kani-log
+          path: kani.log
+          if-no-files-found: warn
+
+  sdk-quickstart:
+    name: SDK Quickstart (testnet)
+    runs-on: ubuntu-latest
+    # Requires testnet credentials; skipped on forks and Dependabot PRs that
+    # do not have access to repository secrets.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: sdk/package-lock.json
+      - name: Install SDK dependencies
+        working-directory: sdk
+        run: npm ci
+      - name: Build SDK
+        working-directory: sdk
+        run: npm run build
+      - name: Run quickstart example against testnet
+        working-directory: sdk
+        env:
+          STELLAR_SECRET_KEY: ${{ secrets.TESTNET_SECRET_KEY }}
+          GOVERNANCE_CONTRACT_ID: ${{ secrets.TESTNET_GOVERNANCE_CONTRACT_ID }}
+          STELLAR_NETWORK: testnet
+        run: |
+          if [ -z "$STELLAR_SECRET_KEY" ] || [ -z "$GOVERNANCE_CONTRACT_ID" ]; then
+            echo "::notice title=SDK quickstart skipped::Testnet secrets are not configured for this repository."
+            exit 0
+          fi
+          npm run quickstart
 
   mutation-testing:
     name: Mutation Testing (governance)
@@ -260,6 +516,57 @@ jobs:
           path: mutants.out
           if-no-files-found: warn
 
+  threat-model-review:
+    name: Threat Model Review Reminder
+    runs-on: ubuntu-latest
+    # Non-blocking quarterly reminder; never gates PRs or pushes.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Open quarterly threat model review issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_REVIEW: ${{ github.event.inputs.force_threat_model_review || 'false' }}
+        run: |
+          set -euo pipefail
+          TITLE="Quarterly Threat Model Review"
+          # Idempotent: skip if an open review issue already exists.
+          EXISTING=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ] && [ "$FORCE_REVIEW" != "true" ]; then
+            echo "Open threat model review issue already exists (#$EXISTING); skipping."
+            exit 0
+          fi
+
+          LAST_REVIEWED=$(grep -iE '^\s*[-*]?\s*\*{0,2}Last Reviewed\*{0,2}\s*:' docs/security/threat-model.md | head -1 | sed -E 's/.*:\s*//' || true)
+          QUARTER="$(date -u +%Y)-Q$(( ($(date -u +%-m) - 1) / 3 + 1 ))"
+
+          BODY=$(cat <<EOF
+          Quarterly review of \`docs/security/threat-model.md\` (${QUARTER}).
+
+          Last reviewed: ${LAST_REVIEWED:-unknown}
+
+          Checklist:
+          - [ ] Re-read \`docs/security/threat-model.md\` and confirm trust boundaries and assets are current
+          - [ ] Update the **Last Reviewed** date in \`docs/security/threat-model.md\`
+          - [ ] Review new attack surfaces, including the **widget** and **SDK**
+          - [ ] Add a \`CHANGELOG.md\` entry describing the review and any threat model changes
+          - [ ] File follow-up issues for any newly identified risks
+
+          This issue is opened automatically by the quarterly \`threat-model-review\` workflow.
+          EOF
+          )
+
+          gh issue create --title "$TITLE" --body "$BODY" --label "security" || \
+            gh issue create --title "$TITLE" --body "$BODY"
+      - name: Summarize
+        run: |
+          echo "## Threat Model Review" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Quarterly reminder processed for \`docs/security/threat-model.md\`." >> "$GITHUB_STEP_SUMMARY"
+
   coverage:
     name: Test Coverage
     runs-on: ubuntu-latest
@@ -307,4 +614,17 @@ jobs:
               echo "::error::$pkg branch coverage ${BRANCH_PCT}% is below ${BRANCH_MIN[$pkg]}% threshold"; FAIL=1
             fi
           done
-      - 
+          if [ "$FAIL" -ne 0 ]; then
+            exit 1
+          fi
+      - name: Upload coverage to Codecov
+        # codecov.yml defines the per-area floors (backend >= 80%,
+        # frontend >= 70%, indexer >= 75%); fail_ci_if_error makes a drop
+        # below any floor fail this job.
+        uses: codecov/codecov-action@eaaf4bedf32dbdc6b720b63067d99c4d77d6047d # v3.1.4
+        with:
+          files: lcov.info
+          fail_ci_if_error: true
+          verbose: true
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}

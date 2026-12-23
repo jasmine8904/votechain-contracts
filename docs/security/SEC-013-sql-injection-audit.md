@@ -343,10 +343,14 @@ While not SQL-injection-specific, the ingestion loop validates event data:
    SQLX_OFFLINE=true cargo build --release
    ```
 
-3. **Verify no string-based queries** on every PR:
+3. **Automated SQL injection guard** — enforced in CI by the `sql-injection-audit`
+   job (see [Automated CI Enforcement](#automated-ci-enforcement) below). Run the
+   same checks locally before pushing:
    ```bash
-   grep -r "format!\|concat!\|to_string()" indexer/src/main.rs | grep -i sql || echo "✅ No dynamic SQL found"
+   ./scripts/check-sql-injection.sh
    ```
+   The manual `grep` one-liner previously recommended here has been replaced by this
+   script, which is the single source of truth for the guard.
 
 ### For Future Changes
 1. **Always use parameterized queries** when adding new SQL code
@@ -389,6 +393,8 @@ The VoteChain indexer has been thoroughly audited and is **secure against SQL in
 - ✅ SQLx compile-time verification configured (`.sqlx` file and Cargo.toml)
 - ✅ Type safety enforced via Rust type system
 - ✅ Input validation applied where applicable
+- ✅ Automated CI enforcement (`sql-injection-audit` job: `cargo sqlx prepare --check`
+  plus `scripts/check-sql-injection.sh` grep guard)
 
 ### No Further Action Required
 
@@ -407,6 +413,8 @@ The indexer meets the security requirements for SQL injection prevention. Ongoin
 - VoteChain Governance Contract: `contracts/governance/src/lib.rs`
 - Indexer Source: `indexer/src/main.rs`
 - Database Migrations: `indexer/migrations/`
+- CI Guard Script: `scripts/check-sql-injection.sh`
+- Offline Query Metadata: `indexer/.sqlx/`
 
 ---
 
@@ -510,6 +518,41 @@ via Rust `HashMap` and iterator operations.
 | No raw/unparameterised user input interpolated into query strings | ✅ Pass |
 | `api/src/lib.rs` contains no SQL (in-memory only) | ✅ Pass |
 | Test-only queries contain no externally-controlled input | ✅ Pass |
+
+---
+
+## Automated CI Enforcement
+
+To ensure a new unsafe query cannot be merged, the `sql-injection-audit` CI job
+runs on every pull request and push to `main`. It performs two independent checks:
+
+### 1. SQLx offline query verification
+
+```bash
+cargo sqlx prepare --check --workspace -- --all-targets
+```
+
+- Runs against the committed offline metadata in `indexer/.sqlx/`.
+- Fails the build if any query in the indexer no longer matches the checked-in
+  metadata (e.g. a new or modified query without regenerated `.sqlx/query-*.json`).
+- No live database connection is required in CI; developers regenerate metadata
+  locally with `cargo sqlx prepare` and commit the result.
+
+### 2. Grep guard against string-concatenated SQL
+
+```bash
+./scripts/check-sql-injection.sh
+```
+
+- Scans `indexer/src/` and `api/src/` for SQL query construction using
+  `format!`, `concat!`, `+` string concatenation, or `.push_str`/`.to_string()`
+  in proximity to `sqlx::query`, `sqlx::query_as`, `raw_sql`, or `query!` macros.
+- Exits non-zero (failing the build) when a match is found, printing the file and
+  line number so the author can replace the dynamic query with a parameterised one.
+- Static string-literal queries and `.bind(...)` calls are permitted.
+
+**Result:** Any new unsafe query — whether it bypasses offline metadata or builds
+SQL via string concatenation — now fails CI and blocks merge.
 
 ---
 

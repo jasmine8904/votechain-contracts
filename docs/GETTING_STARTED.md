@@ -13,9 +13,245 @@ A full written transcript is available in the same document for accessibility.
 
 ---
 
-## Prerequisites
+## Quickstart: Run the Whole Stack Locally
 
-Before you begin, ensure you have the following installed on your system:
+This is the fastest path from a fresh clone to a running local environment: contracts built, the
+Docker stack up, contracts deployed to the local Stellar node, the frontend dev server running, and
+the indexer serving its API. Every command is copy-pasteable and lists the output you should expect.
+
+### Prerequisites
+
+| Tool | Minimum Version | Purpose |
+|------|----------------|---------|
+| **Git** | 2.0+ | Version control |
+| **Docker** + **Docker Compose** | Compose v2 (`docker compose`) | Local Stellar node, backend, Redis, dev container |
+| **Node.js** | 18+ (with `npm`) | Frontend dev server and backend |
+| **Rust** | 1.75.0+ | Smart contracts and indexer (only needed if you run them outside Docker) |
+| **Stellar CLI** | Latest | Build and deploy Soroban contracts (only needed outside Docker) |
+
+Verify the tools you plan to use:
+
+```bash
+git --version
+docker --version
+docker compose version
+node --version
+npm --version
+rustc --version
+cargo --version
+```
+
+Expected output (versions will differ):
+
+```
+git version 2.43.0
+Docker version 26.1.1, build 4cf5afa
+Docker Compose version v2.27.0
+v20.11.1
+10.2.4
+rustc 1.78.0 (9b00956e5 2024-04-29)
+cargo 1.78.0 (54d8815d0 2024-03-26)
+```
+
+If you only want to run the contracts inside Docker, you can skip installing Rust and the Stellar
+CLI locally — the `dev` container provides both.
+
+### Step 1: Clone the Repository
+
+```bash
+git clone https://github.com/veracindarella/votechain-contracts.git
+cd votechain-contracts
+```
+
+Expected output:
+
+```
+Cloning into 'votechain-contracts'...
+remote: Enumerating objects: ...
+Receiving objects: 100% ...
+```
+
+### Step 2: Create Your Local `.env`
+
+Copy the example environment file and adjust values if needed:
+
+```bash
+cp .env.example .env
+```
+
+Expected output: no output (the file is created silently). Confirm it exists:
+
+```bash
+ls -l .env
+```
+
+```
+-rw-r--r--  1 you  staff  1234 Jan  1 12:00 .env
+```
+
+> `.env` is gitignored. Never commit real secrets.
+
+### Step 3: Build the Contracts
+
+Either build locally with Rust installed:
+
+```bash
+make build
+```
+
+or build inside the `dev` container (no local Rust required):
+
+```bash
+docker compose up -d dev
+docker compose exec dev make build
+```
+
+Expected output (paths and timings will vary):
+
+```
+   Compiling votechain-token v0.1.0 (...)
+   Compiling votechain-governance v0.1.0 (...)
+    Finished release [optimized] target(s) in 12.34s
+```
+
+The compiled contracts are written to `target/wasm32-unknown-unknown/release/*.wasm`.
+
+### Step 4: Start the Stack
+
+```bash
+docker compose up -d
+```
+
+Expected output:
+
+```
+[+] Running 5/5
+ ✔ Network votechain_default        Created
+ ✔ Container votechain-redis-1      Healthy
+ ✔ Container votechain-stellar-node-1 Healthy
+ ✔ Container votechain-dev-1        Started
+ ✔ Container votechain-backend-1    Healthy
+```
+
+### Step 5: Verify the Services
+
+```bash
+docker compose ps
+```
+
+Expected output — `stellar-node`, `redis`, and `backend` should report `healthy` (or `running`
+while their healthchecks are still in their start period), and `dev` should report `running`:
+
+```
+NAME                          IMAGE                       STATUS
+votechain-backend-1           votechain-backend           Up 30 seconds (healthy)
+votechain-dev-1               votechain-dev               Up 30 seconds
+votechain-redis-1             redis:7-alpine              Up 30 seconds (healthy)
+votechain-stellar-node-1      stellar/quickstart          Up 30 seconds (healthy)
+```
+
+If a service is still `starting`, wait a few seconds and re-run `docker compose ps`. The
+`stellar-node` healthcheck can take up to `start_period: 30s`.
+
+Confirm the backend health endpoints respond:
+
+```bash
+curl http://localhost:3001/health
+curl http://localhost:3001/ready
+```
+
+Expected output:
+
+```json
+{"status":"ok","uptime":12.3,"version":"1.0.0"}
+{"status":"ready"}
+```
+
+### Step 6: Deploy Contracts to the Local Node
+
+Deploy the built contracts to the local `stellar-node` service:
+
+```bash
+docker compose exec dev bash -c "NETWORK=local ./scripts/deploy.sh"
+```
+
+Expected output (contract IDs will differ):
+
+```
+Deploying token contract...
+Token contract deployed: C...
+Deploying governance contract...
+Governance contract deployed: C...
+Initializing contracts...
+Deployment complete.
+```
+
+### Step 7: Start the Frontend Dev Server
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Expected output:
+
+```
+added 312 packages, and audited 313 packages in 8s
+
+> votechain-frontend@0.1.0 dev
+> vite
+
+  VITE v5.2.0  ready in 412 ms
+
+  ➜  Local:   http://localhost:5173/
+  ➜  Network: use --host to expose
+```
+
+Open [http://localhost:5173/](http://localhost:5173/) in your browser. Leave this terminal running
+and use a new terminal for the next step.
+
+### Step 8: Start the Indexer
+
+The indexer needs Postgres. Start it with Docker, then run the indexer with Cargo (see
+[`indexer/README.md`](../indexer/README.md) for details):
+
+```bash
+docker compose up -d postgres
+cd indexer
+cargo run
+```
+
+Expected output (timings and block numbers will vary):
+
+```
+   Compiling votechain-indexer v0.1.0 (...)
+    Finished dev [unoptimized + debuginfo] target(s) in 20.1s
+     Running `target/debug/votechain-indexer`
+INFO indexer: connected to postgres
+INFO indexer: listening on http://localhost:8080
+INFO indexer: indexing from ledger 1
+```
+
+The indexer API is then available at [http://localhost:8080/](http://localhost:8080/).
+
+### Step 9: Tear Down
+
+Stop the frontend and indexer with `Ctrl+C` in their terminals, then stop the Docker stack:
+
+```bash
+docker compose down
+```
+
+Add `-v` to also remove volumes (including the Postgres and `cargo-cache` data) for a completely
+clean slate.
+
+---
+
+## Prerequisites (Manual Setup)
+
+If you prefer to install everything directly on your machine instead of using Docker, ensure you
+have the following installed:
 
 ### Required Software
 
@@ -90,6 +326,14 @@ make build
 ```
 
 This compiles the contracts to `.wasm` files in the `target/wasm32-unknown-unknown/release/` directory.
+
+Expected output:
+
+```
+   Compiling votechain-token v0.1.0 (...)
+   Compiling votechain-governance v0.1.0 (...)
+    Finished release [optimized] target(s) in 12.34s
+```
 
 ### Step 6: Run Tests
 
@@ -236,28 +480,48 @@ docker compose version
 
 ### Step 2: Start the Environment
 
-From the repository root:
+From the repository root (after copying `.env.example` to `.env` as shown in the Quickstart above):
 
 ```bash
 docker compose up -d
 ```
 
-This starts four services, defined in `docker-compose.yml`:
+This starts the services defined in `docker-compose.yml`:
 
 | Service | Purpose | Port |
 |---------|---------|------|
-| `stellar-node` | Local Soroban-enabled Stellar node (`stellar/quickstart`) | `8000` |
+| `stellar-node` | Local Soroban-enabled Stellar node (`stellar/quickstart`, pinned version) | `8000` |
 | `dev` | Rust toolchain container for building/testing contracts | — |
 | `backend` | Node.js API server | `3001` |
 | `redis` | Cache used by the backend | `6379` |
+| `postgres` | Database used by the indexer | `5432` |
 
 `dev` and `backend` wait on their `depends_on` healthchecks, so `stellar-node` and `redis` will be
 reported healthy before the dependent services start.
+
+> **Pinned quickstart version:** `stellar-node` is pinned to a specific `stellar/quickstart` tag
+> rather than `latest`, so a new quickstart release cannot silently break local development. When
+> you bump the pin, follow the upgrade runbook in [docs/upgrading.md](upgrading.md).
+>
+> **Redis configuration:** the `redis` service runs with an explicit `maxmemory` limit and eviction
+> policy (so a cache restart cannot OOM the host) plus a persistence policy that matches the cache's
+> data-loss tolerance. Both are documented inline in `docker-compose.yml`.
 
 Check that everything came up correctly:
 
 ```bash
 docker compose ps
+```
+
+Expected output — `stellar-node`, `redis`, and `backend` should report `healthy` (or `running`
+while their healthchecks are still in their start period), and `dev` should report `running`:
+
+```
+NAME                          IMAGE                       STATUS
+votechain-backend-1           votechain-backend           Up 30 seconds (healthy)
+votechain-dev-1               votechain-dev               Up 30 seconds
+votechain-redis-1             redis:7-alpine              Up 30 seconds (healthy)
+votechain-stellar-node-1      stellar/quickstart          Up 30 seconds (healthy)
 ```
 
 ### Step 3: Run Tests Inside the Container
@@ -291,6 +555,17 @@ service:
 
 ```bash
 docker compose exec dev bash -c "NETWORK=local ./scripts/deploy.sh"
+```
+
+Expected output (contract IDs will differ):
+
+```
+Deploying token contract...
+Token contract deployed: C...
+Deploying governance contract...
+Governance contract deployed: C...
+Initializing contracts...
+Deployment complete.
 ```
 
 The `dev` service is already configured with `NETWORK=local` and depends on `stellar-node` being
@@ -333,8 +608,8 @@ lsof -i :8000
 
 #### Image pull failures
 
-If `docker compose up` fails to pull `stellar/quickstart` or `redis:7-alpine` (registry timeouts,
-rate limits, or DNS issues):
+If `docker compose up` fails to pull the pinned `stellar/quickstart` image or `redis:8-alpine`
+(registry timeouts, rate limits, or DNS issues):
 
 ```bash
 # Retry the pull explicitly with more verbose output
@@ -370,7 +645,8 @@ docker compose up -d
 docker compose down
 ```
 
-Add `-v` to also remove the `cargo-cache` volume if you want a completely clean slate.
+Add `-v` to also remove the `cargo-cache` volume (and the Postgres and Redis data volumes) if you want a
+completely clean slate.
 
 ## Making Your First Contribution
 
@@ -508,6 +784,25 @@ rustup default stable
 rustup target add wasm32-unknown-unknown
 ```
 
+### Issue: `npm run dev` in `frontend/` fails with "command not found: vite"
+
+**Solution:** Install the frontend dependencies first:
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+### Issue: Indexer fails to connect to Postgres
+
+**Solution:** Start the Postgres service and make sure `DATABASE_URL` in `.env` points at it:
+
+```bash
+docker compose up -d postgres
+docker compose ps postgres
+```
+
 ### Issue: Clippy warnings about unused imports
 
 **Solution:** Remove unused imports or allow them temporarily:
@@ -547,6 +842,10 @@ votechain-contracts/
 │   └── security/            # Security documentation
 ├── scripts/                 # Deployment scripts
 ├── config/                  # Network configurations
+├── frontend/                # React + Vite frontend (`npm run dev` → http://localhost:5173)
+├── indexer/                 # Rust indexer (`cargo run` → http://localhost:8080)
+├── docker-compose.yml       # Local stack: stellar-node, dev, backend, redis, postgres
+├── .env.example             # Template for local environment variables
 ├── Cargo.toml               # Workspace configuration
 ├── Makefile                 # Build commands
 └── README.md                # Project overview
@@ -705,7 +1004,8 @@ Common failure modes encountered during local, Docker, and CI setup. Each entry 
 
 7. **Container cannot reach RPC**
    - Error: `connection refused` to Stellar RPC
-   - Fix: Use host networking or configure proxy URL in `.env`.
+   - Fix: Use host networking or configure proxy URL in `.env`. Inside the stack, use
+     `http://stellar-node:8000/soroban/rpc`; from the host, use `http://localhost:8000/soroban/rpc`.
 
 8. **Volume mount permission errors**
    - Error: `Permission denied` on mounted volumes

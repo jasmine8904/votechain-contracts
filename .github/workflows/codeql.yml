@@ -6,6 +6,16 @@ on:
     branches: [main]
   schedule:
     - cron: '0 8 * * 1'
+  workflow_dispatch:
+    inputs:
+      triage:
+        description: 'List existing open CodeQL alerts for triage into issues'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 jobs:
   analyze:
     # CodeQL's Rust support is limited (no stable query pack), so the Rust
@@ -28,6 +38,9 @@ jobs:
         with:
           category: '/language:javascript-typescript'
 
+  # NOTE: This job name is the stable required status check configured in
+  # branch protection for `main`. Do not rename it without updating the
+  # repository's branch protection rules.
   enforce-severity-gate:
     name: Block on critical/high findings
     needs: analyze
@@ -41,13 +54,18 @@ jobs:
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
         with:
           script: |
-            const { data: alerts } = await github.rest.codeScanning.listAlertsForRepo({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              state: 'open',
-              tool_name: 'CodeQL',
-              ref: `refs/pull/${context.issue.number}/merge`,
-            });
+            const ref = `refs/pull/${context.issue.number}/merge`;
+            const alerts = await github.paginate(
+              github.rest.codeScanning.listAlertsForRepo,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: 'open',
+                tool_name: 'CodeQL',
+                ref,
+                per_page: 100,
+              }
+            );
 
             const blocking = alerts.filter((a) => {
               const severity = a.rule?.security_severity_level;
@@ -66,4 +84,81 @@ jobs:
               );
             } else {
               core.info('No open critical/high severity CodeQL alerts for this PR.');
+            }
+
+  triage-open-alerts:
+    name: Triage open CodeQL alerts
+    needs: analyze
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.triage == 'true')
+    permissions:
+      security-events: read
+      contents: read
+      issues: write
+    steps:
+      - name: List open CodeQL alerts and open a triage issue if any are untracked
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with:
+          script: |
+            const alerts = await github.paginate(
+              github.rest.codeScanning.listAlertsForRepo,
+              {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: 'open',
+                tool_name: 'CodeQL',
+                per_page: 100,
+              }
+            );
+
+            if (alerts.length === 0) {
+              core.info('No open CodeQL alerts to triage.');
+              return;
+            }
+
+            const severityRank = { critical: 0, high: 1, medium: 2, low: 3, note: 4 };
+            const sorted = [...alerts].sort((a, b) => {
+              const sa = severityRank[a.rule?.security_severity_level] ?? 5;
+              const sb = severityRank[b.rule?.security_severity_level] ?? 5;
+              return sa - sb;
+            });
+
+            const lines = sorted.map((a) => {
+              const sev = a.rule?.security_severity_level ?? 'unknown';
+              return `- [ ] #${a.number} (${sev}) ${a.rule.description} — ${a.html_url}`;
+            });
+
+            const title = `CodeQL triage: ${alerts.length} open alert(s)`;
+            const body = [
+              'Automated triage list of open CodeQL alerts. Convert each item into a tracked issue (or dismiss with justification) and check it off.',
+              '',
+              ...lines,
+            ].join('\n');
+
+            const { data: existing } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'security,codeql-triage',
+              per_page: 100,
+            });
+
+            const alreadyTracked = existing.find((i) => i.title === title);
+            if (alreadyTracked) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: alreadyTracked.number,
+                body,
+              });
+              core.info(`Updated existing triage issue #${alreadyTracked.number}.`);
+            } else {
+              const { data: created } = await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['security', 'codeql-triage'],
+              });
+              core.info(`Created triage issue #${created.number}.`);
             }
