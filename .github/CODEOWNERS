@@ -4,6 +4,9 @@
 # Smart contracts - require contract maintainer review
 contracts/                          @veracindarella/contract-maintainers
 
+# Infrastructure / Terraform - require DevOps owner review
+infra/terraform/                    @veracindarella/devops-owner
+
 # Security documentation - require security team review
 docs/security/                      @veracindarella/security-team
 

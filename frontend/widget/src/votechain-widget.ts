@@ -23,11 +23,19 @@
  *   limit        Max proposals to show           (default: 5)
  *   filter-state Proposal state to filter by     (default: "active")
  *                Pass "" to show all states.
+ *   csp-nonce    Per-request CSP nonce for allowlisted inline scripts
+ *                (falls back to window.__VOTECHAIN_CSP_NONCE__).
  *
  * Usage:
  *   <script src="votechain-widget.js"></script>
  *   <votechain-proposals api-url="https://api.votechain.dev" theme="dark" locale="es"
  *     accent="#e53e3e" limit="3"></votechain-proposals>
+ *
+ * CSP: the widget never injects inline scripts without a nonce. When the host
+ * page serves a strict Content-Security-Policy (no `unsafe-inline`), pass the
+ * per-request nonce via the `csp-nonce` attribute or the global
+ * `window.__VOTECHAIN_CSP_NONCE__`; any allowlisted inline script the widget
+ * injects will carry that nonce.
  */
 
 interface Proposal {
@@ -213,7 +221,15 @@ class VotechainProposals extends HTMLElement {
   private _lastProposals: Proposal[] | null = null;
 
   static get observedAttributes() {
-    return ["api-url", "theme", "locale", "accent", "limit", "filter-state"];
+    return [
+      "api-url",
+      "theme",
+      "locale",
+      "accent",
+      "limit",
+      "filter-state",
+      "csp-nonce",
+    ];
   }
 
   constructor() {
@@ -285,6 +301,36 @@ class VotechainProposals extends HTMLElement {
     return v === null ? "active" : v;
   }
 
+  /**
+   * Per-request CSP nonce for allowlisted inline scripts.
+   * Prefers the `csp-nonce` attribute, then the host-provided global.
+   */
+  private get _cspNonce(): string {
+    const attr = this.getAttribute("csp-nonce");
+    if (attr) return attr.trim();
+    const globalNonce = (window as unknown as { __VOTECHAIN_CSP_NONCE__?: unknown })
+      .__VOTECHAIN_CSP_NONCE__;
+    return typeof globalNonce === "string" ? globalNonce.trim() : "";
+  }
+
+  /**
+   * Injects an allowlisted inline script into the shadow root.
+   * Refuses to inject when no nonce is available so the widget never
+   * violates a strict CSP (no `unsafe-inline`).
+   */
+  private _injectInlineScript(source: string): HTMLScriptElement | null {
+    const nonce = this._cspNonce;
+    if (!nonce) {
+      return null;
+    }
+    const script = document.createElement("script");
+    script.nonce = nonce;
+    script.setAttribute("nonce", nonce);
+    script.textContent = source;
+    this.shadow.appendChild(script);
+    return script;
+  }
+
   private _applyAccent() {
     this.style.setProperty("--vc-accent", this._accent);
   }
@@ -322,6 +368,10 @@ class VotechainProposals extends HTMLElement {
         </div>
       </div>
     `;
+    // Allowlisted inline script, injected only with a valid per-request nonce.
+    this._injectInlineScript(
+      "window.dispatchEvent(new CustomEvent('votechain-widget:rendered'));"
+    );
   }
 
   private async _fetchProposals() {

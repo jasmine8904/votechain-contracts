@@ -72,3 +72,56 @@ export function sanitizeProposal<T extends { title: string; description?: string
     description: proposal.description ? sanitizeText(proposal.description) : proposal.description,
   };
 }
+
+/**
+ * Placeholder returned when a wallet address fails validation (SEC-015).
+ */
+export const INVALID_WALLET_ADDRESS = 'Invalid wallet address';
+
+/**
+ * Placeholder returned when a transaction XDR fails validation (SEC-015).
+ */
+export const INVALID_TRANSACTION_XDR = 'Invalid transaction data';
+
+// Stellar public keys (G...) and muxed accounts (M...) are base32 strings.
+const STELLAR_ADDRESS_RE = /^[GM][A-Z2-7]{55}$/;
+
+// Base64 (standard or URL-safe) with optional padding, as produced by XDR encoding.
+const BASE64_XDR_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;
+
+/**
+ * Sanitise a wallet address received from an untrusted source (e.g. Freighter)
+ * before it is displayed (SEC-015).
+ *
+ * The value is stripped of any HTML markup first, then validated against the
+ * Stellar address format.  Anything that does not match is replaced with a
+ * safe placeholder so that malformed or injected values are never rendered.
+ *
+ * @param value - The untrusted wallet address.
+ * @returns A validated address, or `INVALID_WALLET_ADDRESS`.
+ */
+export function sanitizeWalletAddress(value: string): string {
+  if (typeof value !== 'string') return INVALID_WALLET_ADDRESS;
+  const cleaned = sanitizeText(value).trim();
+  if (!STELLAR_ADDRESS_RE.test(cleaned)) return INVALID_WALLET_ADDRESS;
+  return cleaned;
+}
+
+/**
+ * Sanitise a transaction XDR envelope received from an untrusted source
+ * (e.g. Freighter) before it is displayed (SEC-015).
+ *
+ * The value is stripped of any HTML markup first, then validated as a
+ * base64-encoded XDR blob.  Anything that does not match is replaced with a
+ * safe placeholder so that malformed or injected values are never rendered.
+ *
+ * @param value - The untrusted transaction XDR string.
+ * @returns A validated XDR string, or `INVALID_TRANSACTION_XDR`.
+ */
+export function sanitizeTransactionXdr(value: string): string {
+  if (typeof value !== 'string') return INVALID_TRANSACTION_XDR;
+  const cleaned = sanitizeText(value).trim();
+  if (cleaned.length === 0 || cleaned.length % 4 === 1) return INVALID_TRANSACTION_XDR;
+  if (!BASE64_XDR_RE.test(cleaned)) return INVALID_TRANSACTION_XDR;
+  return cleaned;
+}

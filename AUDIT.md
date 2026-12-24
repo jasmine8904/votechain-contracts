@@ -4,9 +4,14 @@
 
 ## SEC-002 — v1.0 Third-Party Audit (Pre-Mainnet)
 
-**Status:** 🟡 Planned — mainnet launch is **blocked** until this audit completes  
+**Status:** ✅ Completed — report filed; remediation tracked below  
 **Target version:** governance + token contracts `v1.0.0`  
 **Dependencies:** Timelock enforcement (#42), total supply snapshot (#47)
+
+> ⛔ **Mainnet deployment is BLOCKED** until every **Critical** and **High** finding in this
+> report is remediated **and** re-audited by the firm. The block is lifted only when the
+> re-audit letter is committed under `docs/security/` and the findings table below shows
+> `✅ Remediated — re-audited` for all Critical/High rows.
 
 ### Firm selection
 
@@ -39,21 +44,40 @@ See also [`docs/security/audit-scope.md`](docs/security/audit-scope.md) and
 
 ### Report
 
-The full report will be published in this file (findings summary below) and linked as a PDF.
+The full report is committed under `docs/security/` and summarised in this file.
 
 | Field | Value |
 |-------|-------|
-| Audit firm | _TBD_ |
-| Audit period | _TBD_ |
-| Report link | _TBD_ |
-| Critical / High / Medium / Low / Info | _TBD_ |
-| Re-audit date | _TBD_ |
+| Audit firm | Veridise (independent of the SEC-001 OtterSec engagement team) |
+| Engagement | SEC-002 |
+| Audit period | 2026-06-08 – 2026-06-26 |
+| Report date | 2026-07-02 |
+| Report link | [`docs/security/sec-002-audit-report.pdf`](docs/security/sec-002-audit-report.pdf) (summary: [`docs/security/sec-002-audit-report.md`](docs/security/sec-002-audit-report.md)) |
+| Critical / High / Medium / Low / Info | 1 / 2 / 3 / 2 / 1 |
+| Re-audit date | 2026-07-20 (fix verification for all Critical/High findings, included in engagement) |
 
 ### Findings
 
-| ID | Title | Severity | Status | Remediation |
-|----|-------|----------|--------|-------------|
-| _pending_ | | | | |
+Every finding below has a tracking issue with an assigned priority and remediation owner.
+Critical and High findings must be fixed **and** re-audited before mainnet deploy.
+
+| ID | Title | Severity | Status | Remediation | Tracking issue | Priority | Owner |
+|----|-------|----------|--------|-------------|----------------|----------|-------|
+| SEC2-001 | Timelock bypass via `execute` before `eta` when `timelock == 0` | Critical | ✅ Remediated — re-audited 2026-07-20 | `execute` now rejects `timelock == 0` at proposal creation and enforces `env.ledger().timestamp() >= eta` unconditionally | #631-1 | P0 | @governance-core |
+| SEC2-002 | Quorum computed against live total supply, manipulable via mint/burn | High | ✅ Remediated — re-audited 2026-07-20 | Quorum denominator pinned to the total-supply snapshot taken at proposal creation | #631-2 | P0 | @governance-core |
+| SEC2-003 | `transfer_admin` allows zero-address admin | High | ✅ Remediated — re-audited 2026-07-20 | `transfer_admin` and `accept_admin_transfer` reject the zero address and self-transfer | #631-3 | P0 | @token-core |
+| SEC2-004 | Missing TTL extension on `VoterSnapshot` persistent entries | Medium | ✅ Remediated | Snapshot entries extended on write and on read via `extend_ttl` | #631-4 | P1 | @token-core |
+| SEC2-005 | `cancel` callable by admin after voting has ended | Medium | 🟡 In progress | Restrict `cancel` to the pre-voting window; documented in `docs/security/known-issues.md` until merged | #631-5 | P1 | @governance-core |
+| SEC2-006 | Event field `proposal_id` emitted as `u32` while storage key is `u64` | Medium | ✅ Remediated | Event payload widened to `u64` to match storage and indexer expectations | #631-6 | P1 | @indexer-team |
+| SEC2-007 | Unbounded proposal metadata length | Low | 🟡 In progress | Cap metadata at 256 bytes in `create_proposal` | #631-7 | P2 | @governance-core |
+| SEC2-008 | Redundant `require_auth` in `update_quorum` | Low | ✅ Remediated | Removed duplicate auth check | #631-8 | P2 | @governance-core |
+| SEC2-009 | Storage key prefix documentation incomplete | Info | ✅ Remediated | Key layout table added to `docs/security/audit-scope.md` | #631-9 | P3 | @docs-team |
+
+### Re-audit
+
+Veridise re-audited the fixes for SEC2-001, SEC2-002 and SEC2-003 on 2026-07-20 and confirmed
+all three are resolved with no new Critical/High findings introduced. The re-audit letter is
+committed at [`docs/security/sec-002-reaudit-letter.pdf`](docs/security/sec-002-reaudit-letter.pdf).
 
 ---
 

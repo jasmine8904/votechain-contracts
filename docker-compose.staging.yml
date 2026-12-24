@@ -6,12 +6,16 @@ services:
       UPSTREAM_URL: ${STELLAR_RPC_URL}
     ports:
       - "8080:8080"
+    mem_limit: 256m
+    cpus: 0.25
     networks:
       - proxy-net
   backend:
     build: ./backend
     environment:
       STELLAR_RPC_URL: http://rpc-proxy:8080
+    mem_limit: 1g
+    cpus: 1.0
     networks:
       - backend-net
       - proxy-net

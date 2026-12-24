@@ -1,12 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { isValidStellarAddress } from "../utils/stellarAddress";
+import { sanitizeWalletAddress, sanitizeTransactionXdr } from "../utils/walletSanitize";
 
 export const STELLAR_NETWORK: "TESTNET" | "MAINNET" =
   (import.meta.env.VITE_STELLAR_NETWORK ?? "TESTNET").toUpperCase() === "MAINNET"
     ? "MAINNET"
     : "TESTNET";
 const FREIGHTER_DOWNLOAD = "https://www.freighter.app/";
+/** Link to the troubleshooting FAQ (docs/faq.md). */
+export const FAQ_URL = "/docs/faq.md";
 /** Button stays disabled for this long after every click (debounce). */
 export const CONNECT_DEBOUNCE_MS = 2000;
 /** Consecutive failures before a cooldown is enforced. */
@@ -44,7 +47,22 @@ function truncate(addr: string) {
   if (!isValidStellarAddress(addr)) {
     return "invalid-address";
   }
-  return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
+  const safe = sanitizeWalletAddress(addr);
+  if (!safe) {
+    return "invalid-address";
+  }
+  return `${safe.slice(0, 6)}...${safe.slice(-4)}`;
+}
+
+/**
+ * SEC-015: transaction XDR is untrusted extension input. It is only ever
+ * rendered as escaped React text (never via dangerouslySetInnerHTML), and
+ * is passed through the sanitization helper first so control characters,
+ * markup and overlong payloads cannot be displayed as-is.
+ */
+function renderXdr(xdr: string | null | undefined) {
+  const safe = sanitizeTransactionXdr(xdr);
+  return safe ?? "";
 }
 
 export function FreighterWallet() {
@@ -61,6 +79,7 @@ export function FreighterWallet() {
   const failedAttempts = useRef(0);
   const inFlight = useRef(false);
   const [mismatchDismissed, setMismatchDismissed] = useState(false);
+  const [transactionXdr, setTransactionXdr] = useState<string | null>(null);
 
   // Clear the cooldown once it expires.
   useEffect(() => {
@@ -112,7 +131,12 @@ export function FreighterWallet() {
       if (!isValidStellarAddress(address)) {
         throw new Error(t("wallet.failed"));
       }
-      setWallet({ address, network, connected: true });
+      // SEC-015: store only the sanitized address.
+      const safeAddress = sanitizeWalletAddress(address);
+      if (!safeAddress) {
+        throw new Error(t("wallet.failed"));
+      }
+      setWallet({ address: safeAddress, network, connected: true });
       failedAttempts.current = 0;
     } catch (e: unknown) {
       setError((e as { message?: string })?.message ?? t("wallet.failed"));
@@ -128,6 +152,7 @@ export function FreighterWallet() {
 
   function disconnect() {
     setWallet({ address: null, network: null, connected: false });
+    setTransactionXdr(null);
     setError(null);
   }
 
@@ -149,9 +174,17 @@ export function FreighterWallet() {
         </button>
       ) : (
         <>
-          <span title={wallet.address ?? ""} aria-label="Connected wallet address">
+          <span
+            title={sanitizeWalletAddress(wallet.address) ?? ""}
+            aria-label="Connected wallet address"
+          >
             {truncate(wallet.address!)}
           </span>
+          {transactionXdr && (
+            <span data-testid="wallet-xdr" title={renderXdr(transactionXdr)}>
+              {renderXdr(transactionXdr)}
+            </span>
+          )}
           <button onClick={disconnect} aria-label="Disconnect wallet">
             {t("wallet.disconnect")}
           </button>
@@ -174,24 +207,33 @@ export function FreighterWallet() {
               : t("wallet.networkMismatch", { network: wallet.network, expected: STELLAR_NETWORK })}{" "}
           <button onClick={() => setMismatchDismissed(true)} aria-label={t("wallet.dismissWarning")}>
             ×
-          </button>
+          </button>{" "}
+          <a href={FAQ_URL} target="_blank" rel="noreferrer" data-testid="faq-link">
+            {t("wallet.faqLink")}
+          </a>
         </span>
       )}
 
       {cooldownUntil !== null && (
         <span role="status" style={{ color: "orange" }}>
-          {t("wallet.cooldown", { seconds: Math.ceil(COOLDOWN_MS / 1000) })}
+          {t("wallet.cooldown", { seconds: Math.ceil(COOLDOWN_MS / 1000) })}{" "}
+          <a href={FAQ_URL} target="_blank" rel="noreferrer" data-testid="faq-link">
+            {t("wallet.faqLink")}
+          </a>
         </span>
       )}
 
       {error && (
         <span role="alert" style={{ color: "red" }}>
-          {error}{" "}
+          {sanitizeWalletAddress(error) ?? error}{" "}
           {error.includes("not found") && (
             <a href={FREIGHTER_DOWNLOAD} target="_blank" rel="noreferrer">
               {t("wallet.install")}
             </a>
-          )}
+          )}{" "}
+          <a href={FAQ_URL} target="_blank" rel="noreferrer" data-testid="faq-link">
+            {t("wallet.faqLink")}
+          </a>
         </span>
       )}
     </div>

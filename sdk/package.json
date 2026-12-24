@@ -22,7 +22,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "test:contract": "vitest run --config vitest.contract.config.ts"
+    "test:contract": "vitest run --config vitest.contract.config.ts",
+    "example:quickstart": "npm run build && tsx examples/quickstart.ts"
   },
   "dependencies": {
     "@stellar/stellar-sdk": "17.5.0"
@@ -39,7 +40,8 @@
     "typescript": "^7.0.2",
     "vitest": "^5.0.5",
     "@vitest/coverage-v8": "^5.1.2",
-    "@pact-foundation/pact": "^17.1.5"
+    "@pact-foundation/pact": "^17.1.5",
+    "tsx": "^4.19.2"
   },
   "publishConfig": {
     "access": "public"

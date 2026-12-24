@@ -1,7 +1,10 @@
 # ADR-001: Contract Upgrade Strategy
 
 ## Status
-Accepted
+Superseded by [ADR-001: Stellar Soroban Platform](./ADR-001-stellar-soroban-platform.md)
+
+## Date
+2024-01-15
 
 ## Context
 

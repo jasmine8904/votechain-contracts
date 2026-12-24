@@ -1,0 +1,234 @@
+name: Mutation Testing Nightly
+
+on:
+  schedule:
+    # Run nightly at 03:00 UTC
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts-mutants:
+    name: Contracts mutation testing (cargo-mutants)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-mutants-${{ hashFiles('**/Cargo.lock', '.cargo/mutants.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-mutants-
+
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+
+      - name: Run cargo-mutants on contracts
+        # Uses the existing .cargo/mutants.toml configuration.
+        run: |
+          set +e
+          cargo mutants --workspace --config .cargo/mutants.toml --output mutants.out
+          status=$?
+          # cargo-mutants exits non-zero when mutants survive; that is expected.
+          if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+            exit "$status"
+          fi
+          exit 0
+
+      - name: Summarize surviving mutants
+        if: always()
+        run: |
+          {
+            echo "## Contracts mutation testing (cargo-mutants)"
+            echo ""
+            if [ -f mutants.out/outcomes.json ]; then
+              total=$(jq '[.[] | select(.scenario != null)] | length' mutants.out/outcomes.json 2>/dev/null || echo "unknown")
+              survived=$(jq '[.[] | select(.summary == "SURVIVED")] | length' mutants.out/outcomes.json 2>/dev/null || echo "unknown")
+              caught=$(jq '[.[] | select(.summary == "CAUGHT")] | length' mutants.out/outcomes.json 2>/dev/null || echo "unknown")
+              missed=$(jq '[.[] | select(.summary == "MISSED")] | length' mutants.out/outcomes.json 2>/dev/null || echo "unknown")
+              timeout=$(jq '[.[] | select(.summary == "TIMEOUT")] | length' mutants.out/outcomes.json 2>/dev/null || echo "unknown")
+              echo "| Metric | Count |"
+              echo "| --- | --- |"
+              echo "| Total mutants | ${total} |"
+              echo "| Caught | ${caught} |"
+              echo "| Survived | ${survived} |"
+              echo "| Missed | ${missed} |"
+              echo "| Timeout | ${timeout} |"
+            else
+              echo "No outcomes.json found; see the \`mutants-contracts-report\` artifact for details."
+            fi
+            echo ""
+            echo "Full report: artifact \`mutants-contracts-report\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload surviving mutants report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-contracts-report
+          path: mutants.out
+          if-no-files-found: warn
+          retention-days: 30
+
+  backend-stryker:
+    name: Backend mutation testing (Stryker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Run Stryker
+        working-directory: backend
+        run: |
+          set +e
+          npx stryker run --configFile stryker.config.json
+          status=$?
+          # Stryker exits non-zero when the mutation score is below threshold; that is expected.
+          if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+            exit "$status"
+          fi
+          exit 0
+
+      - name: Summarize surviving mutants
+        if: always()
+        run: |
+          {
+            echo "## Backend mutation testing (Stryker)"
+            echo ""
+            report="backend/reports/mutation/mutation.json"
+            if [ -f "$report" ]; then
+              total=$(jq '[.files[] | .mutants[]] | length' "$report" 2>/dev/null || echo "unknown")
+              survived=$(jq '[.files[] | .mutants[] | select(.status == "Survived")] | length' "$report" 2>/dev/null || echo "unknown")
+              killed=$(jq '[.files[] | .mutants[] | select(.status == "Killed")] | length' "$report" 2>/dev/null || echo "unknown")
+              no_cov=$(jq '[.files[] | .mutants[] | select(.status == "NoCoverage")] | length' "$report" 2>/dev/null || echo "unknown")
+              timeout=$(jq '[.files[] | .mutants[] | select(.status == "Timeout")] | length' "$report" 2>/dev/null || echo "unknown")
+              echo "| Metric | Count |"
+              echo "| --- | --- |"
+              echo "| Total mutants | ${total} |"
+              echo "| Killed | ${killed} |"
+              echo "| Survived | ${survived} |"
+              echo "| No coverage | ${no_cov} |"
+              echo "| Timeout | ${timeout} |"
+            else
+              echo "No mutation.json found; see the \`stryker-backend-report\` artifact for details."
+            fi
+            echo ""
+            echo "Full report: artifact \`stryker-backend-report\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Stryker report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stryker-backend-report
+          path: |
+            backend/reports/mutation
+            backend/reports/stryker
+          if-no-files-found: warn
+          retention-days: 30
+
+  mutation-trends:
+    name: Mutation testing trends
+    needs: [contracts-mutants, backend-stryker]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download contracts report
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: mutants-contracts-report
+          path: artifacts/contracts
+
+      - name: Download Stryker report
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: stryker-backend-report
+          path: artifacts/backend
+
+      - name: Build trend summary
+        run: |
+          mkdir -p trends
+          contracts_survived="unknown"
+          contracts_total="unknown"
+          if [ -f artifacts/contracts/outcomes.json ]; then
+            contracts_survived=$(jq '[.[] | select(.summary == "SURVIVED")] | length' artifacts/contracts/outcomes.json 2>/dev/null || echo "unknown")
+            contracts_total=$(jq '[.[] | select(.scenario != null)] | length' artifacts/contracts/outcomes.json 2>/dev/null || echo "unknown")
+          fi
+
+          backend_survived="unknown"
+          backend_total="unknown"
+          if [ -f artifacts/backend/mutation/mutation.json ]; then
+            backend_survived=$(jq '[.files[] | .mutants[] | select(.status == "Survived")] | length' artifacts/backend/mutation/mutation.json 2>/dev/null || echo "unknown")
+            backend_total=$(jq '[.files[] | .mutants[]] | length' artifacts/backend/mutation/mutation.json 2>/dev/null || echo "unknown")
+          fi
+
+          run_date=$(date -u +%Y-%m-%d)
+          cat > trends/mutation-trends.json <<EOF
+          {
+            "date": "${run_date}",
+            "run_id": "${GITHUB_RUN_ID}",
+            "commit": "${GITHUB_SHA}",
+            "targets": {
+              "contracts": {
+                "tool": "cargo-mutants",
+                "total": "${contracts_total}",
+                "survived": "${contracts_survived}"
+              },
+              "backend": {
+                "tool": "stryker",
+                "total": "${backend_total}",
+                "survived": "${backend_survived}"
+              }
+            }
+          }
+          EOF
+
+          {
+            echo "## Mutation testing trends (${run_date})"
+            echo ""
+            echo "| Target | Tool | Total mutants | Surviving mutants |"
+            echo "| --- | --- | --- | --- |"
+            echo "| contracts | cargo-mutants | ${contracts_total} | ${contracts_survived} |"
+            echo "| backend | stryker | ${backend_total} | ${backend_survived} |"
+            echo ""
+            echo "Trend data: artifact \`mutation-trends\` (JSON, retained 90 days)."
+            echo "Compare with previous nightly runs in the Actions run history for this workflow."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload trends artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-trends
+          path: trends
+          if-no-files-found: warn
+          retention-days: 90

@@ -127,6 +127,7 @@ import {
   revokeApiKey,
   suspendApiKey,
   reinstateApiKey,
+  ROTATED_KEY_GRACE_PERIOD_MS,
 } from "../src/services/apiKeyService";
 import { apiKeyAuth } from "../src/middleware/apiKeyAuth";
 
@@ -291,6 +292,110 @@ describe("apiKeyService", () => {
   it("throws when reinstating a non-suspended key", async () => {
     const { meta } = await createApiKey("GACTIVE", "Active Key");
     await expect(reinstateApiKey(meta.id)).rejects.toThrow("Key is not suspended");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Secrets-deletion policy: rotated keys are revoked after a grace period
+// ---------------------------------------------------------------------------
+
+describe("rotated key grace period (secrets-deletion policy)", () => {
+  beforeEach(() => {
+    store.clear();
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    store.clear();
+  });
+
+  it("documents a positive grace period", () => {
+    expect(ROTATED_KEY_GRACE_PERIOD_MS).toBeGreaterThan(0);
+  });
+
+  it("keeps the old key usable during the grace period, then rejects it after", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2024-01-01T00:00:00.000Z"));
+
+    const { rawKey: oldKey, meta } = await createApiKey("GGRACE", "Grace Test");
+    const { rawKey: newKey } = await rotateApiKey(meta.id);
+
+    // Immediately after rotation the old key still resolves (grace window)
+    expect(await resolveApiKey(oldKey)).not.toBeNull();
+    expect(await resolveApiKey(newKey)).not.toBeNull();
+
+    // Just before the grace period expires the old key is still accepted
+    vi.advanceTimersByTime(ROTATED_KEY_GRACE_PERIOD_MS - 1);
+    expect(await resolveApiKey(oldKey)).not.toBeNull();
+
+    // At the boundary the old key is revoked
+    vi.advanceTimersByTime(1);
+    expect(await resolveApiKey(oldKey)).toBeNull();
+
+    // The new key continues to work
+    const resolvedNew = await resolveApiKey(newKey);
+    expect(resolvedNew?.id).toBe(meta.id);
+    expect(resolvedNew?.status).toBe("active");
+  });
+
+  it("records the revocation deadline on the key metadata after rotation", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2024-01-01T00:00:00.000Z"));
+
+    const { meta } = await createApiKey("GDEADLINE", "Deadline Test");
+    await rotateApiKey(meta.id);
+
+    const afterRotate = await getApiKeyMeta(meta.id);
+    expect(afterRotate?.previousKeyExpiresAt).toBeDefined();
+    expect(afterRotate?.previousKeyExpiresAt).toBe(
+      Date.now() + ROTATED_KEY_GRACE_PERIOD_MS
+    );
+  });
+
+  it("rejects the old key at the auth middleware once the grace period has elapsed", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2024-01-01T00:00:00.000Z"));
+
+    const { rawKey: oldKey, meta } = await createApiKey("GMIDDLEWARE", "Middleware Grace");
+    const { rawKey: newKey } = await rotateApiKey(meta.id);
+
+    const run = async (key: string) => {
+      const req = mockRequest({ headers: { authorization: `Bearer ${key}` } });
+      const res = mockResponse();
+      const next = vi.fn();
+      await apiKeyAuth(req as never, res as never, next);
+      return { req, res, next };
+    };
+
+    // Within the grace period the old key still authenticates
+    const during = await run(oldKey);
+    expect(during.next).toHaveBeenCalled();
+    expect(during.req.apiKeyTier).toBe("api_key");
+
+    // After the grace period the old key is rejected
+    vi.advanceTimersByTime(ROTATED_KEY_GRACE_PERIOD_MS);
+    const after = await run(oldKey);
+    expect(after.next).not.toHaveBeenCalled();
+    const call = (after.res._calls as Array<{ status?: number; body?: { error: { code: string } } }>)[0];
+    expect(call?.status).toBe(401);
+    expect(call?.body?.error?.code).toBe("INVALID_API_KEY");
+
+    // The new key still authenticates
+    const fresh = await run(newKey);
+    expect(fresh.next).toHaveBeenCalled();
+    expect(fresh.req.apiKeyTier).toBe("api_key");
+  });
+
+  it("revokes the previous key immediately when the grace period is zero", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2024-01-01T00:00:00.000Z"));
+
+    const { rawKey: oldKey, meta } = await createApiKey("GZEROGRACE", "Zero Grace");
+    const { rawKey: newKey } = await rotateApiKey(meta.id, { gracePeriodMs: 0 });
+
+    expect(await resolveApiKey(oldKey)).toBeNull();
+    expect(await resolveApiKey(newKey)).not.toBeNull();
   });
 });
 

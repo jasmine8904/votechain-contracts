@@ -12,10 +12,70 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import React from "react";
+import React, { useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { useSearchParams } from "react-router-dom";
+import TagFilter from "../components/TagFilter";
+
+const TAGS_QUERY_PARAM = "tags";
+
+function parseTags(raw: string | null): string[] {
+  if (!raw) {
+    return [];
+  }
+  return raw
+    .split(",")
+    .map((tag) => tag.trim())
+    .filter((tag) => tag.length > 0);
+}
 
 export default function ProposalList() {
   const { t } = useTranslation();
-  return <div>{t("proposal.listTitle")}</div>;
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const selectedTags = useMemo(
+    () => parseTags(searchParams.get(TAGS_QUERY_PARAM)),
+    [searchParams]
+  );
+
+  const handleTagsChange = useCallback(
+    (tags: string[]) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          const cleaned = tags.map((tag) => tag.trim()).filter(Boolean);
+          if (cleaned.length > 0) {
+            next.set(TAGS_QUERY_PARAM, cleaned.join(","));
+          } else {
+            next.delete(TAGS_QUERY_PARAM);
+          }
+          return next;
+        },
+        { replace: true }
+      );
+    },
+    [setSearchParams]
+  );
+
+  const handleClearAll = useCallback(() => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete(TAGS_QUERY_PARAM);
+        return next;
+      },
+      { replace: true }
+    );
+  }, [setSearchParams]);
+
+  return (
+    <div>
+      <h1>{t("proposal.listTitle")}</h1>
+      <TagFilter
+        selectedTags={selectedTags}
+        onChange={handleTagsChange}
+        onClearAll={handleClearAll}
+      />
+    </div>
+  );
 }

@@ -73,6 +73,11 @@ function cspReportRateLimit(req: Request, res: Response, next: NextFunction): vo
   next();
 }
 
+// SEC-012: this path must stay in sync with the `report-uri` / `report-to`
+// values emitted by Nginx (frontend/deploy/nginx.conf) and helmet
+// (backend/src/middleware/security.ts). The widget embed exception
+// (frame-ancestors / script-src allowances for the embeddable widget) is
+// documented in docs/security/SEC-012-content-security-policy.md.
 router.post(
   "/csp-report",
   cspReportRateLimit,
@@ -84,6 +89,8 @@ router.post(
     // report-to format:  [ { type: "csp-violation", body: { ... } }, ... ]
     const reports = Array.isArray(body)
       ? body
+          .filter((entry) => entry && typeof entry === "object" && entry.body)
+          .map((entry) => entry.body)
       : body && body["csp-report"]
         ? [body["csp-report"]]
         : body

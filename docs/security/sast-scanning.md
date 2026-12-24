@@ -48,6 +48,63 @@ same blocking effect on PRs that CodeQL's severity gate has for the TypeScript s
 If CodeQL later ships first-class Rust support, this document should be revisited and the
 `analyze` job's `languages` matrix expanded to include `rust` again.
 
+## Semgrep baseline (issue #649)
+
+To catch new findings without re-litigating the whole repository on every PR, CI also runs
+[Semgrep](https://semgrep.dev) with a **committed baseline** of pre-existing findings.
+
+- **Where:** the `semgrep-baseline` job in `.github/workflows/ci.yml`, on every push to `main` and
+  every pull request targeting `main`.
+- **Rulesets:** `p/typescript`, `p/javascript`, `p/rust`, and `p/secrets` (the `p/secrets` ruleset
+  is what catches accidentally committed credentials, which CodeQL's query packs do not cover).
+- **Baseline file:** `.semgrep-baseline.json`, committed at the repository root. It is the JSON
+  output of a full scan of the tree and records the fingerprints of every finding that existed
+  when the baseline was last refreshed.
+- **Gate:** the job runs `semgrep --config ... --baseline-commit`-style diffing via
+  `semgrep ci --baseline-ref`/`semgrep scan --baseline-commit` against the committed baseline and
+  **fails only when a finding is not present in the baseline**. Pre-existing findings are reported
+  as informational and do not block the PR. This job is a required status check.
+
+### Generating / refreshing the baseline
+
+A maintainer refreshes the baseline when a batch of findings has been fixed (so the baseline
+shrinks) or when a new ruleset is added (so the baseline grows):
+
+```bash
+# from the repository root, on an up-to-date main
+semgrep scan \
+  --config p/typescript --config p/javascript --config p/rust --config p/secrets \
+  --json --output .semgrep-baseline.json
+git add .semgrep-baseline.json
+git commit -m "chore(security): refresh Semgrep baseline"
+```
+
+Refresh it in its own PR with no source changes, so the diff of the baseline file is reviewable on
+its own. Never refresh the baseline in the same PR that introduces new code — that would silently
+absorb the new findings.
+
+### Triaging baseline findings
+
+Every finding recorded in `.semgrep-baseline.json` must be triaged rather than left to rot:
+
+1. Run the scan command above and list the findings (or read the `semgrep-baseline` job's
+   informational output on a PR).
+2. For each finding, decide **fix**, **false positive**, or **accepted risk**.
+3. File a GitHub issue for each real finding, labelled `security` and `sast-baseline`, with the
+   rule id, file path, line, and a suggested owner (the CODEOWNERS entry for that path, or the
+   team that owns the crate/package). Link the issue from the triage table below.
+4. When the fix lands, refresh the baseline (see above) so the finding drops out of it.
+5. False positives and accepted risks are recorded in the triage table with the reason, and stay
+   in the baseline so they keep being ignored by the gate.
+
+| # | Rule | Path | Disposition | Issue / owner |
+|---|------|------|-------------|---------------|
+| — | — | — | — | _to be filled in by the triage pass_ |
+
+The CodeQL `enforce-severity-gate` described above **remains in place** and is unaffected by the
+Semgrep baseline: a `critical`/`high` CodeQL alert still blocks merge even if Semgrep reports
+nothing new.
+
 ## Existing findings triage (issue #310 / #640 acceptance criterion)
 
 Triaging **existing** open code-scanning alerts in the GitHub Security tab requires
@@ -83,3 +140,4 @@ with a reason) within the same week.
 |----------|---------|------------------------------|------------------------|
 | TypeScript/JavaScript | push to `main`, PR to `main`, weekly (Mon 08:00 UTC) | Yes — `enforce-severity-gate` | `Analyze (javascript-typescript)`, `enforce-severity-gate` |
 | Rust | push to `main`, PR to `main` (via `ci.yml`/`audit.yml`) | Yes — any `clippy`/`cargo audit` failure blocks the required checks | `lint`, `security-audit` (in `ci.yml`), `cargo audit` job (in `audit.yml`) |
+| TypeScript/JavaScript/Rust (Semgrep) | push to `main`, PR to `main` | Yes — any finding **not** in `.semgrep-baseline.json` fails `semgrep-baseline` | `semgrep-baseline` |

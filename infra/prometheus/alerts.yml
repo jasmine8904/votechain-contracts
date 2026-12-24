@@ -76,6 +76,7 @@ groups:
             2x the sustainable rate (measured over both 1h and 5m windows).
             If this continues, the 99.9% availability SLO will be breached
             within the 30-day window. Current 1h burn rate: {{ $value }}.
+            See the Grafana SLO dashboard (UID: votechain-api-slo).
 
       - alert: SLOErrorBudgetBurnRate5x
         expr: >
@@ -101,6 +102,44 @@ groups:
             5x the sustainable rate (measured over both 6h and 30m windows).
             Immediate intervention is required — the 99.9% availability SLO
             will be breached if this continues. Current 6h burn rate: {{ $value }}.
+            See the Grafana SLO dashboard (UID: votechain-api-slo).
+
+      - alert: SLOErrorBudgetExhausted
+        expr: >
+          1 - (
+            sum(rate(votechain_http_requests_total{status=~"5.."}[30d]))
+            /
+            (0.001 * clamp_min(sum(rate(votechain_http_requests_total[30d])), 1))
+          ) <= 0
+        for: 5m
+        labels:
+          severity: critical
+          slo: availability
+        annotations:
+          summary: "SLO error budget exhausted (CRITICAL)"
+          description: >
+            The 30-day error budget for the 99.9% availability SLO has been
+            fully consumed. Page the on-call engineer and follow the error
+            budget policy. See the Grafana SLO dashboard (UID: votechain-api-slo).
+
+      - alert: SLOSyntheticHighErrorRateTest
+        expr: >
+          (
+            sum(rate(votechain_http_requests_total{status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(votechain_http_requests_total[5m])), 1)
+          ) > 0.01
+        for: 1m
+        labels:
+          severity: warning
+          slo: availability
+          synthetic: "true"
+        annotations:
+          summary: "Synthetic high error rate test alert"
+          description: >
+            Synthetic test alert used to validate the SLO alerting path: the
+            5m 5xx error rate has exceeded 1%. See the Grafana SLO dashboard
+            (UID: votechain-api-slo). Current error rate: {{ $value | humanizePercentage }}.
 
       - alert: SLOLatencyP95Exceeded
         expr: >
@@ -117,3 +156,4 @@ groups:
           description: >
             The 95th percentile request latency has exceeded the 500ms SLO
             target for 10 minutes. Current value: {{ $value }}s.
+            See the Grafana SLO dashboard (UID: votechain-api-slo).

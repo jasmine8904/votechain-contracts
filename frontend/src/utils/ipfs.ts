@@ -147,3 +147,77 @@ export function decodeFullDescriptionCid(
   if (!cid) return null;
   return { excerpt: description.slice(0, idx), cid };
 }
+
+/**
+ * Shape of a proposal discussion comment as pinned to IPFS (#689).
+ * The CID of the pinned JSON is what gets referenced off-chain; the
+ * on-chain vote may additionally carry it as its `comment_hash`.
+ */
+export interface ProposalCommentPayload {
+  /** Author's Stellar public key (or display identifier). */
+  author: string;
+  /** Comment body text. */
+  body: string;
+  /** ISO-8601 timestamp of when the comment was created. */
+  createdAt: string;
+  /** Optional CID of the parent comment, for threaded replies. */
+  parentCid?: string;
+}
+
+/**
+ * Pins a proposal comment to IPFS via the backend upload proxy (#689).
+ *
+ * Serialises `payload` as JSON and uploads it with {@link uploadToIpfs},
+ * returning the resulting CID. The discussion UI stores that CID and
+ * resolves the comment text again with {@link fetchProposalComment}.
+ */
+export async function pinProposalComment(
+  payload: ProposalCommentPayload,
+  uploadUrl: string = '/api/ipfs/upload',
+  timeoutMs: number = DEFAULT_TIMEOUT_MS
+): Promise<string> {
+  const body = payload.body.trim();
+  if (!body) {
+    throw new Error('Comment body must not be empty.');
+  }
+  const serialised = JSON.stringify({ ...payload, body });
+  return uploadToIpfs(serialised, uploadUrl, timeoutMs);
+}
+
+/**
+ * Fetches and parses a proposal comment pinned with {@link pinProposalComment}.
+ * Returns `null` if the pinned content is not valid comment JSON.
+ */
+export async function fetchProposalComment(
+  cid: string,
+  gateway: string = DEFAULT_IPFS_GATEWAY,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS
+): Promise<ProposalCommentPayload | null> {
+  const raw = await fetchFromIpfs(cid, gateway, timeoutMs);
+  try {
+    const parsed = JSON.parse(raw) as Partial<ProposalCommentPayload>;
+    if (typeof parsed.author !== 'string' || typeof parsed.body !== 'string') {
+      return null;
+    }
+    return {
+      author: parsed.author,
+      body: parsed.body,
+      createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : '',
+      parentCid: typeof parsed.parentCid === 'string' ? parsed.parentCid : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds a gateway URL for a comment CID, reusing {@link ipfsGatewayUrl}.
+ * Convenience wrapper so discussion components do not need to know the
+ * default gateway constant.
+ */
+export function commentGatewayUrl(
+  cid: string,
+  gateway: string = DEFAULT_IPFS_GATEWAY
+): string {
+  return ipfsGatewayUrl(cid, gateway);
+}

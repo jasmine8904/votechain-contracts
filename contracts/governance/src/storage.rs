@@ -24,12 +24,21 @@
 //!
 //! Storage tiers in use:
 //! - **Instance** – singleton config values (`Admin`, `VotingToken`,
-//!   `ProposalCount`, `MinProposalBalance`, `ProposalCooldown`, `MinDuration`, `MaxDuration`, `Version`).
+//!   `ProposalCount`, `MinProposalBalance`, `ProposalCooldown`, `ContractState`,
+//!   `RestrictAdminVote`, `Paused`, `Version`, `TimelockDuration`, `MinDuration`,
+//!   `MaxDuration`, `PendingAdmin`, `AdminTransferExpiry`, `PreviousWasmHash`,
+//!   `MaxActiveProposals`, `ActiveProposalsCount`, `MinQuorumBps`).
 //!   Shares the contract instance TTL; cheap to access.
 //! - **Persistent** – proposal data and per-voter records (`Proposal`,
-//!   `HasVoted`, `VoteRecord`, `VoterSnapshot`, `LastProposal`,
-//!   `VoteLock`, `ProposalBalanceCheckpoint`).
+//!   `HasVoted`, `ProposalExtended`, `VoteRecord`, `VoterSnapshot`,
+//!   `LastProposal`, `Delegation`, `ProposalTemplate`, `VoteLock`,
+//!   `ProposalBalanceCheckpoint`).
 //!   Survives ledger expiry; must be bumped explicitly for long-lived entries.
+//! - **Temporary** – not used by this contract.
+//!
+//! The authoritative per-key reference (tier, payload type, TTL behaviour and
+//! the accessor functions that read/write each key) lives in
+//! `docs/storage.md`.  Keep that table in sync with this module.
 //!
 //! ## Key-space isolation between related variants
 //!
@@ -108,6 +117,15 @@ pub const TTL_MAX_LEDGERS: u32 = 3_110_400;
 //   DataKey::RestrictAdminVote  – whether admin may vote on own proposals
 //   DataKey::Paused             – contract pause flag
 //   DataKey::Version            – semver tuple (major, minor, patch)
+//   DataKey::TimelockDuration   – mandatory delay (seconds) before execution
+//   DataKey::MinDuration        – minimum voting duration (seconds)
+//   DataKey::MaxDuration        – maximum voting duration (seconds)
+//   DataKey::PendingAdmin       – nominated admin awaiting acceptance
+//   DataKey::AdminTransferExpiry– expiry timestamp for the pending nomination
+//   DataKey::PreviousWasmHash   – previous WASM hash for rollback
+//   DataKey::MaxActiveProposals – cap on simultaneously active proposals
+//   DataKey::ActiveProposalsCount – current number of active proposals
+//   DataKey::MinQuorumBps       – minimum quorum floor in basis points
 //
 // PERSISTENT storage – per-key TTL, survives ledger expiry independently.
 //                      Used for data that must outlive any single ledger and
@@ -115,9 +133,12 @@ pub const TTL_MAX_LEDGERS: u32 = 3_110_400;
 //
 //   DataKey::Proposal(id)                  – full proposal struct
 //   DataKey::HasVoted(proposal_id, voter)  – deduplication flag per voter
+//   DataKey::ProposalExtended(proposal_id) – one-shot voting-extension flag
 //   DataKey::VoteRecord(proposal_id, voter)– immutable vote audit record
 //   DataKey::VoterSnapshot(proposal_id, voter) – balance snapshot at vote time
 //   DataKey::LastProposal(proposer)        – timestamp of proposer's last proposal
+//   DataKey::Delegation(delegator)         – delegate address for a delegator
+//   DataKey::ProposalTemplate(template_id) – reusable proposal template
 //
 // TEMPORARY storage  – short-lived, ledger-TTL-bound entries. Used for
 //                      in-flight multisig admin actions (ADR-007) so that
@@ -234,6 +255,9 @@ pub fn get_voting_token(env: &Env) -> Result<Address, ContractError> {
 }
 
 /// Records that `voter` has voted on `proposal_id`.
+///
+/// Persistent tier, payload `bool`.  No explicit TTL bump is performed; the
+/// entry inherits the default persistent-entry lifetime.
 pub fn mark_voted(env: &Env, proposal_id: u64, voter: &Address) {
     env.storage()
         .persistent()
@@ -249,6 +273,8 @@ pub fn has_voted(env: &Env, proposal_id: u64, voter: &Address) -> bool {
 }
 
 /// Records that `proposal_id`'s voting period has been extended once via `extend_voting`.
+///
+/// Persistent tier, payload `bool`.  No explicit TTL bump is performed.
 pub fn mark_extended(env: &Env, proposal_id: u64) {
     env.storage()
         .persistent()
@@ -264,6 +290,8 @@ pub fn has_extended(env: &Env, proposal_id: u64) -> bool {
 }
 
 /// Stores the vote record for `voter` on `proposal_id`.
+///
+/// Persistent tier, payload [`VoteRecord`].  No explicit TTL bump is performed.
 pub fn save_vote_record(env: &Env, proposal_id: u64, voter: &Address, record: &VoteRecord) {
     env.storage()
         .persistent()
@@ -277,6 +305,9 @@ pub fn get_vote_record(env: &Env, proposal_id: u64, voter: &Address) -> Option<V
         .get(&DataKey::VoteRecord(proposal_id, voter.clone()))
 }
 
+/// Stores the minimum token balance required to create a proposal.
+///
+/// Instance tier, payload `i128`.
 pub fn set_min_proposal_balance(env: &Env, v: i128) {
     env.storage()
         .instance()
@@ -290,6 +321,9 @@ pub fn get_min_proposal_balance(env: &Env) -> i128 {
         .unwrap_or(0)
 }
 
+/// Stores the per-address cooldown (seconds) between proposal creations.
+///
+/// Instance tier, payload `u64`.
 pub fn set_proposal_cooldown(env: &Env, v: u64) {
     env.storage().instance().set(&DataKey::ProposalCooldown, &v);
 }
@@ -301,6 +335,9 @@ pub fn get_proposal_cooldown(env: &Env) -> u64 {
         .unwrap_or(0)
 }
 
+/// Stores the timestamp of `proposer`'s most recent proposal.
+///
+/// Persistent tier, payload `u64`.  No explicit TTL bump is performed.
 pub fn set_last_proposal(env: &Env, proposer: &Address, ts: u64) {
     env.storage()
         .persistent()
@@ -316,6 +353,8 @@ pub fn get_last_proposal(env: &Env, proposer: &Address) -> u64 {
 
 /// Records the voter's token balance snapshot for a given proposal.
 /// Called once per voter per proposal at the time of casting their vote.
+///
+/// Persistent tier, payload `i128`.  No explicit TTL bump is performed.
 pub fn save_voter_snapshot(env: &Env, proposal_id: u64, voter: &Address, weight: i128) {
     env.storage()
         .persistent()
@@ -427,6 +466,8 @@ pub fn get_proposal_balance_checkpoint(env: &Env, proposal_id: u64) -> Option<u6
     ts
 }
 /// Stores the contract version as a `(major, minor, patch)` tuple.
+///
+/// Instance tier, payload `(u32, u32, u32)`.
 pub fn set_version(env: &Env, version: (u32, u32, u32)) {
     env.storage().instance().set(&DataKey::Version, &version);
 }
@@ -440,6 +481,8 @@ pub fn get_version(env: &Env) -> (u32, u32, u32) {
 }
 
 /// Stores whether admin is restricted from voting on their own proposals.
+///
+/// Instance tier, payload `bool`.
 pub fn set_restrict_admin_vote(env: &Env, v: bool) {
     env.storage()
         .instance()
@@ -455,6 +498,8 @@ pub fn get_restrict_admin_vote(env: &Env) -> bool {
 }
 
 /// Stores the mandatory delay (seconds) a passed proposal must wait before it can be executed.
+///
+/// Instance tier, payload `u64`.
 pub fn set_timelock_duration(env: &Env, v: u64) {
     env.storage().instance().set(&DataKey::TimelockDuration, &v);
 }
@@ -468,6 +513,8 @@ pub fn get_timelock_duration(env: &Env) -> u64 {
 }
 
 /// Sets the contract paused state.
+///
+/// Instance tier, payload `bool`.
 pub fn set_paused(env: &Env, paused: bool) {
     env.storage().instance().set(&DataKey::Paused, &paused);
 }
@@ -480,6 +527,9 @@ pub fn is_paused(env: &Env) -> bool {
         .unwrap_or(false)
 }
 
+/// Stores the minimum allowed voting duration (seconds).
+///
+/// Instance tier, payload `u64`.
 pub fn set_min_duration(env: &Env, v: u64) {
     env.storage().instance().set(&DataKey::MinDuration, &v);
 }
@@ -491,6 +541,9 @@ pub fn get_min_duration(env: &Env) -> u64 {
         .unwrap_or(60)
 }
 
+/// Stores the maximum allowed voting duration (seconds).
+///
+/// Instance tier, payload `u64`.
 pub fn set_max_duration(env: &Env, v: u64) {
     env.storage().instance().set(&DataKey::MaxDuration, &v);
 }
@@ -503,6 +556,8 @@ pub fn get_max_duration(env: &Env) -> u64 {
 }
 
 /// Stores the pending admin address nominated for rotation.
+///
+/// Instance tier, payload `Address`.
 pub fn set_pending_admin(env: &Env, addr: &Address) {
     env.storage().instance().set(&DataKey::PendingAdmin, addr);
 }
@@ -513,6 +568,9 @@ pub fn get_pending_admin(env: &Env) -> Option<Address> {
 }
 
 /// Clears the pending admin nomination.
+///
+/// Removes both `DataKey::PendingAdmin` and `DataKey::AdminTransferExpiry`
+/// from instance storage.
 pub fn clear_pending_admin(env: &Env) {
     env.storage().instance().remove(&DataKey::PendingAdmin);
     env.storage()
@@ -521,6 +579,8 @@ pub fn clear_pending_admin(env: &Env) {
 }
 
 /// Stores the expiry timestamp for the pending admin nomination.
+///
+/// Instance tier, payload `u64`.
 pub fn set_admin_transfer_expiry(env: &Env, ts: u64) {
     env.storage()
         .instance()
@@ -543,6 +603,8 @@ pub fn get_admin_transfer_expiry(env: &Env) -> u64 {
 ///
 /// Stored in persistent storage so that delegations survive ledger expiry
 /// without needing to be re-submitted on every proposal.
+///
+/// Persistent tier, payload `Address`.  No explicit TTL bump is performed.
 pub fn set_delegation(env: &Env, delegator: &Address, delegate: &Address) {
     env.storage()
         .persistent()
@@ -568,6 +630,8 @@ pub fn clear_delegation(env: &Env, delegator: &Address) {
 }
 
 /// Stores the previous WASM hash for rollback purposes.
+///
+/// Instance tier, payload `BytesN<32>`.
 pub fn set_previous_wasm_hash(env: &Env, hash: &soroban_sdk::BytesN<32>) {
     env.storage()
         .instance()
@@ -586,6 +650,8 @@ pub fn get_previous_wasm_hash(env: &Env) -> Option<soroban_sdk::BytesN<32>> {
 const DEFAULT_MAX_ACTIVE_PROPOSALS: u64 = 50;
 
 /// Stores the global cap on simultaneously active proposals.
+///
+/// Instance tier, payload `u64`.
 pub fn set_max_active_proposals(env: &Env, cap: u64) {
     env.storage()
         .instance()
@@ -610,6 +676,8 @@ pub fn count_active_proposals(env: &Env) -> u64 {
 }
 
 /// Increments the active-proposal counter by one.
+///
+/// Instance tier, payload `u64` (`DataKey::ActiveProposalsCount`).
 pub fn increment_active_proposals(env: &Env) {
     let current = count_active_proposals(env);
     env.storage()
@@ -618,6 +686,8 @@ pub fn increment_active_proposals(env: &Env) {
 }
 
 /// Decrements the active-proposal counter by one (saturating at zero).
+///
+/// Instance tier, payload `u64` (`DataKey::ActiveProposalsCount`).
 pub fn decrement_active_proposals(env: &Env) {
     let current = count_active_proposals(env);
     env.storage()
@@ -634,8 +704,9 @@ pub const MAX_TEMPLATE_ID_LEN: u32 = 64;
 
 /// Stores a proposal template in persistent storage, keyed by its template ID.
 ///
-/// Also bumps the persistent-storage TTL so the entry survives long-term
-/// without expiring.
+/// Persistent tier, payload [`ProposalTemplate`].  Also bumps the
+/// persistent-storage TTL to `TTL_MAX_LEDGERS` when less than `TTL_MIN_LEDGERS`
+/// remain, so the entry survives long-term without expiring.
 pub fn save_template(env: &Env, template: &ProposalTemplate) {
     let key = DataKey::ProposalTemplate(template.template_id.clone());
     env.storage().persistent().set(&key, template);
@@ -683,6 +754,8 @@ pub fn remove_template(env: &Env, template_id: &String) -> bool {
 
 /// Stores the minimum quorum floor (in basis points) in instance storage.
 /// `10` BPS = 0.1 % of total supply.
+///
+/// Instance tier, payload `u32`.
 pub fn set_min_quorum_bps(env: &Env, bps: u32) {
     env.storage().instance().set(&DataKey::MinQuorumBps, &bps);
 }

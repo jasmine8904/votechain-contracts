@@ -170,6 +170,30 @@ function formatDuration(secs: number): string {
   return `${m}m ${s}s remaining`;
 }
 
+/**
+ * Coarse bucket used to throttle screen-reader announcements: the countdown
+ * is announced only when it crosses a minute boundary or a key threshold
+ * (1 day / 1 hour / 1 minute / expiry), never every second.
+ */
+function announcementBucket(secs: number): string {
+  if (secs <= 0) return "closed";
+  if (secs <= 60) return "minute";
+  if (secs <= 3600) return `hour:${Math.floor(secs / 60)}`;
+  if (secs <= 86400) return `day:${Math.floor(secs / 3600)}`;
+  return `multi:${Math.floor(secs / 86400)}`;
+}
+
+function formatAnnouncement(secs: number): string {
+  if (secs <= 0) return "Voting closed";
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  if (secs > 86400) return `${d} day${d === 1 ? "" : "s"} remaining`;
+  if (secs >= 3600) return `${h} hour${h === 1 ? "" : "s"} remaining`;
+  if (secs >= 60) return `${m} minute${m === 1 ? "" : "s"} remaining`;
+  return "Less than a minute remaining";
+}
+
 function fmt(n: number): string {
   return n.toLocaleString();
 }
@@ -260,13 +284,29 @@ function ProposalCard({
   submitting,
   delegatedTo,
 }: ProposalCardProps) {
+  // Always derive remaining time from the proposal's on-chain end_time so the
+  // countdown stays accurate across reloads and never drifts from a local
+  // start timestamp.
   const secs = secondsUntil(proposal.end_time);
-  const endingSoon = secs > 0 && secs < 3600;
+  const expired = secs <= 0;
+  const endingSoon = !expired && secs < 3600;
   const isDelegated = delegatedTo !== null;
+
+  // Throttled screen-reader announcement: only changes at minute boundaries
+  // and key thresholds (1 day / 1 hour / 1 minute / expiry).
+  const bucket = announcementBucket(secs);
+  const [announcement, setAnnouncement] = useState(() => formatAnnouncement(secs));
+  const lastBucketRef = useRef(bucket);
+
+  useEffect(() => {
+    if (lastBucketRef.current === bucket) return;
+    lastBucketRef.current = bucket;
+    setAnnouncement(formatAnnouncement(secs));
+  }, [bucket, secs]);
 
   return (
     <article
-      className="proposal-card"
+      className={`proposal-card${expired ? " proposal-card--closed" : ""}`}
       aria-label={`Proposal ${proposal.id}: ${sanitizeText(proposal.title)}`}
     >
       <header className="card-header">
@@ -277,11 +317,11 @@ function ProposalCard({
           <h3 className="proposal-title">{sanitizeText(proposal.title)}</h3>
         </div>
         <span
-          className="state-badge badge-active"
+          className={`state-badge ${expired ? "badge-closed" : "badge-active"}`}
           role="status"
-          aria-label="Status: Active"
+          aria-label={expired ? "Status: Voting closed" : "Status: Active"}
         >
-          Active
+          {expired ? "Voting closed" : "Active"}
         </span>
       </header>
 
@@ -298,8 +338,13 @@ function ProposalCard({
 
       <div className="card-footer">
         <span
-          className={`countdown${endingSoon ? " ending-soon" : ""}`}
-          aria-label={`Time remaining: ${formatDuration(secs)}`}
+          className={`countdown${endingSoon ? " ending-soon" : ""}${expired ? " countdown--closed" : ""}`}
+          role="timer"
+          aria-label={
+            expired
+              ? "Voting closed for this proposal"
+              : `Time remaining: ${formatDuration(secs)}`
+          }
         >
           <svg
             aria-hidden="true"
@@ -319,9 +364,17 @@ function ProposalCard({
           </svg>
           {formatDuration(secs)}
         </span>
+        {/* Throttled live region: announces only at minute/threshold changes. */}
+        <span className="sr-only" aria-live="polite" aria-atomic="true">
+          {announcement}
+        </span>
       </div>
 
-      {voted ? (
+      {expired ? (
+        <p className="voting-closed" role="status">
+          Voting closed — this proposal is no longer accepting votes.
+        </p>
+      ) : voted ? (
         <p className="already-voted" aria-live="polite">
           You voted <strong>{voted}</strong> on this proposal.
         </p>
@@ -345,7 +398,7 @@ function ProposalCard({
               type="button"
               className={`vote-btn vote-btn--${choice.toLowerCase()}`}
               onClick={() => onVote(choice)}
-              disabled={submitting}
+              disabled={submitting || expired}
               aria-label={`Vote ${choice} on proposal ${proposal.id}: ${sanitizeText(proposal.title)}`}
               aria-pressed={selectedChoice === choice}
             >
@@ -423,7 +476,10 @@ export default function VotingPanel() {
     if (proposals.length === 0) return;
     tickRef.current = setInterval(() => forceUpdate((n) => n + 1), 1000);
     return () => {
-      if (tickRef.current) clearInterval(tickRef.current);
+      if (tickRef.current) {
+        clearInterval(tickRef.current);
+        tickRef.current = null;
+      }
     };
   }, [proposals]);
 
@@ -615,18 +671,24 @@ export default function VotingPanel() {
       {/* Proposal list */}
       {connected && !loading && proposals.length > 0 && (
         <ul className="proposal-list" role="list" aria-label="Active proposals">
-          {proposals.map((p) => (
-            <li key={p.id}>
-              <ProposalCard
-                proposal={p}
-                voted={voted[p.id]}
-                selectedChoice={pendingProposal?.id === p.id ? pendingChoice : undefined}
-                onVote={(choice) => openConfirmation(p, choice)}
-                submitting={submitting}
-                delegatedTo={delegatedTo}
-              />
-            </li>
-          ))}
+          {proposals.map((p) => {
+            const expired = secondsUntil(p.end_time) <= 0;
+            return (
+              <li key={p.id}>
+                <ProposalCard
+                  proposal={p}
+                  voted={voted[p.id]}
+                  selectedChoice={pendingProposal?.id === p.id ? pendingChoice : undefined}
+                  onVote={(choice) => {
+                    if (expired) return;
+                    openConfirmation(p, choice);
+                  }}
+                  submitting={submitting}
+                  delegatedTo={delegatedTo}
+                />
+              </li>
+            );
+          })}
         </ul>
       )}
 

@@ -54,6 +54,10 @@ export interface WalletContextValue {
   delegationLoading: boolean;
   /** Last delegation lookup error message, or null */
   delegationError: string | null;
+  /** Configured contract admin public key, or null when unset */
+  adminAddress: string | null;
+  /** True when the connected wallet matches the configured admin address */
+  isAdmin: boolean;
   /** Request wallet access and read address + network */
   connect: () => Promise<void>;
   /** Clear wallet state (no on-chain action needed for Freighter) */
@@ -80,6 +84,26 @@ export function setDelegationFetcher(fetcher: DelegationFetcher | null): void {
   delegationFetcher = fetcher;
 }
 
+/**
+ * Resolve the configured contract admin address.
+ * Prefers VITE_ADMIN_STELLAR_ADDRESS, falling back to a backend-provided
+ * value exposed on window.__VOTECHAIN_ADMIN_ADDRESS__.
+ */
+function getConfiguredAdminAddress(): string | null {
+  const envValue = (
+    import.meta as unknown as { env?: Record<string, string | undefined> }
+  )?.env?.VITE_ADMIN_STELLAR_ADDRESS;
+  const winValue = (window as unknown as Record<string, unknown>)
+    .__VOTECHAIN_ADMIN_ADDRESS__;
+  const candidate =
+    typeof envValue === 'string' && envValue.trim()
+      ? envValue
+      : typeof winValue === 'string' && winValue.trim()
+        ? winValue
+        : null;
+  return candidate ? candidate.trim() : null;
+}
+
 // ── Context ──────────────────────────────────────────────────
 
 const WalletContext = createContext<WalletContextValue | null>(null);
@@ -101,6 +125,14 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [delegatedTo, setDelegatedToState] = useState<string | null>(null);
   const [delegationLoading, setDelegationLoading] = useState(false);
   const [delegationError, setDelegationError] = useState<string | null>(null);
+  const [adminAddress, setAdminAddress] = useState<string | null>(() =>
+    getConfiguredAdminAddress(),
+  );
+
+  // Keep the admin address in sync if it is injected after mount
+  useEffect(() => {
+    setAdminAddress(getConfiguredAdminAddress());
+  }, []);
 
   // Restore session if Freighter is already connected
   useEffect(() => {
@@ -187,6 +219,12 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     void refreshDelegation();
   }, [address, refreshDelegation]);
 
+  const isAdmin =
+    connected &&
+    !!address &&
+    !!adminAddress &&
+    address.trim() === adminAddress;
+
   const value: WalletContextValue = {
     address,
     network,
@@ -197,6 +235,8 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     isDelegated: delegatedTo !== null,
     delegationLoading,
     delegationError,
+    adminAddress,
+    isAdmin,
     connect,
     disconnect,
     refreshDelegation,

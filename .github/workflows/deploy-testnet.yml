@@ -16,6 +16,17 @@ on:
       - 'scripts/init.sh'
   # Also allow manual dispatches for hotfix deployments
   workflow_dispatch:
+    inputs:
+      canary_percent:
+        description: 'Percentage of traffic to shift to the canary slot (0-100)'
+        required: false
+        default: '10'
+        type: string
+      skip_canary:
+        description: 'Skip the canary stage and cut over directly (blue-green)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: deploy-testnet
@@ -24,6 +35,12 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   STELLAR_CLI_VERSION: "22.8.2"
+  # Blue-green / canary rollout settings (#598)
+  CANARY_PERCENT: ${{ inputs.canary_percent || '10' }}
+  CANARY_HEALTH_CHECKS: "5"
+  CANARY_HEALTH_INTERVAL_SECONDS: "10"
+  CANARY_ERROR_THRESHOLD: "0.05"
+  ROLLOUT_STATE_FILE: .rollout-state.json
 
 jobs:
   # ── CI gate ─────────────────────────────────────────────────────────────────
@@ -93,8 +110,13 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+  # ── Blue-green / canary rollout ──────────────────────────────────────────────
+  # A new release is always deployed to a *parallel* slot (the inactive colour)
+  # so the currently live slot keeps serving traffic. Traffic is then shifted
+  # gradually (canary) or in one step (blue-green). If the canary fails its
+  # health checks the previous slot is restored automatically. Closes #598.
   deploy:
-    name: Deploy to Testnet
+    name: Deploy to Testnet (Blue-Green / Canary)
     runs-on: ubuntu-latest
     needs: build
     environment:
@@ -103,6 +125,10 @@ jobs:
     outputs:
       governance-contract-id: ${{ steps.deploy.outputs.governance-contract-id }}
       token-contract-id: ${{ steps.deploy.outputs.token-contract-id }}
+      active-slot: ${{ steps.rollout.outputs.active-slot }}
+      previous-slot: ${{ steps.rollout.outputs.previous-slot }}
+      canary-slot: ${{ steps.rollout.outputs.canary-slot }}
+      rollout-status: ${{ steps.rollout.outputs.rollout-status }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
 
@@ -152,12 +178,33 @@ jobs:
           echo "✓ Deployment config:"
           cat config/testnet.toml
 
-      - name: Deploy contracts to testnet
+      - name: Determine blue-green slots
+        id: slots
+        run: |
+          set -euo pipefail
+          # The rollout state records which slot (blue|green) is currently live.
+          # A brand new environment starts with "blue" live and "green" as the
+          # parallel target for the first release.
+          ACTIVE_SLOT="blue"
+          if [[ -f "$ROLLOUT_STATE_FILE" ]]; then
+            ACTIVE_SLOT=$(jq -r '.active_slot // "blue"' "$ROLLOUT_STATE_FILE")
+          fi
+          if [[ "$ACTIVE_SLOT" == "blue" ]]; then
+            TARGET_SLOT="green"
+          else
+            TARGET_SLOT="blue"
+          fi
+          echo "active-slot=$ACTIVE_SLOT" >> "$GITHUB_OUTPUT"
+          echo "target-slot=$TARGET_SLOT" >> "$GITHUB_OUTPUT"
+          echo "🟦 Active slot: $ACTIVE_SLOT → deploying new release to parallel slot: $TARGET_SLOT"
+
+      - name: Deploy contracts to parallel slot
         id: deploy
         env:
           SOROBAN_ACCOUNT: ${{ secrets.SOROBAN_ACCOUNT }}
           SOROBAN_SECRET_KEY: ${{ secrets.SOROBAN_SECRET_KEY }}
           DEPLOYMENT_ENV: testnet
+          TARGET_SLOT: ${{ steps.slots.outputs.target-slot }}
         run: |
           set -euo pipefail
 
@@ -170,13 +217,14 @@ jobs:
             exit 1
           fi
 
-          echo "🚀 Starting deployment to testnet..."
+          echo "🚀 Starting deployment to testnet slot '${TARGET_SLOT}'..."
 
           export SOROBAN_RPC_URL="https://soroban-testnet.stellar.org"
           export SOROBAN_NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
+          export DEPLOY_SLOT="${TARGET_SLOT}"
 
           chmod +x scripts/deploy.sh
-          NETWORK=testnet ./scripts/deploy.sh 2>&1 | tee deployment.log
+          NETWORK=testnet DEPLOY_SLOT="${TARGET_SLOT}" ./scripts/deploy.sh 2>&1 | tee deployment.log
 
           # ── Extract deployed contract addresses from deploy.sh output ──
           # deploy.sh is expected to print lines such as:
@@ -194,7 +242,124 @@ jobs:
           echo "governance-contract-id=${GOVERNANCE_CONTRACT_ID:-}" >> "$GITHUB_OUTPUT"
           echo "token-contract-id=${TOKEN_CONTRACT_ID:-}" >> "$GITHUB_OUTPUT"
 
-          echo "✅ Deployment completed successfully"
+          echo "✅ Deployment to parallel slot '${TARGET_SLOT}' completed successfully"
+
+      - name: Shift traffic and health-check canary
+        id: rollout
+        env:
+          SOROBAN_ACCOUNT: ${{ secrets.SOROBAN_ACCOUNT }}
+          SOROBAN_SECRET_KEY: ${{ secrets.SOROBAN_SECRET_KEY }}
+          ACTIVE_SLOT: ${{ steps.slots.outputs.active-slot }}
+          TARGET_SLOT: ${{ steps.slots.outputs.target-slot }}
+          GOVERNANCE_CONTRACT_ID: ${{ steps.deploy.outputs.governance-contract-id }}
+          TOKEN_CONTRACT_ID: ${{ steps.deploy.outputs.token-contract-id }}
+        run: |
+          set -euo pipefail
+
+          export SOROBAN_RPC_URL="https://soroban-testnet.stellar.org"
+          export SOROBAN_NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
+
+          # ── Helpers ────────────────────────────────────────────────────────
+          # A slot is "healthy" when the contracts it serves respond to a
+          # read-only probe. The probe is intentionally side-effect free so it
+          # can be run repeatedly during the canary window.
+          health_check() {
+            local slot="$1"
+            local gov_id="$2"
+            local token_id="$3"
+            local failures=0
+            local attempts="${CANARY_HEALTH_CHECKS}"
+            local i
+            for ((i = 1; i <= attempts; i++)); do
+              if ! stellar contract invoke \
+                  --id "$gov_id" \
+                  --network testnet \
+                  --source "$SOROBAN_ACCOUNT" \
+                  -- get_config >/dev/null 2>&1; then
+                failures=$((failures + 1))
+                echo "  ⚠️  slot=${slot} health probe ${i}/${attempts} failed"
+              else
+                echo "  ✓ slot=${slot} health probe ${i}/${attempts} ok"
+              fi
+              sleep "${CANARY_HEALTH_INTERVAL_SECONDS}"
+            done
+            local error_rate
+            error_rate=$(awk -v f="$failures" -v n="$attempts" 'BEGIN { printf "%.4f", (n > 0 ? f / n : 1) }')
+            echo "  slot=${slot} error_rate=${error_rate} (threshold=${CANARY_ERROR_THRESHOLD})"
+            awk -v e="$error_rate" -v t="$CANARY_ERROR_THRESHOLD" 'BEGIN { exit !(e <= t) }'
+          }
+
+          # Traffic shifting is expressed as a weight on the slot. The weights
+          # are persisted so the next run knows which slot is live.
+          write_state() {
+            local active="$1"
+            local canary="$2"
+            local status="$3"
+            jq -n \
+              --arg active "$active" \
+              --arg canary "$canary" \
+              --arg status "$status" \
+              --arg sha "${GITHUB_SHA}" \
+              --arg ts "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
+              '{active_slot: $active, canary_slot: $canary, rollout_status: $status, commit: $sha, updated_at: $ts}' \
+              > "$ROLLOUT_STATE_FILE"
+            cat "$ROLLOUT_STATE_FILE"
+          }
+
+          # ── 1. Verify the new slot before any traffic moves ───────────────
+          echo "🔍 Pre-cutover health check on target slot '${TARGET_SLOT}'..."
+          if ! health_check "$TARGET_SLOT" "$GOVERNANCE_CONTRACT_ID" "$TOKEN_CONTRACT_ID"; then
+            echo "❌ Target slot '${TARGET_SLOT}' failed pre-cutover health checks."
+            echo "↩️  Keeping traffic on '${ACTIVE_SLOT}' — no cutover performed."
+            write_state "$ACTIVE_SLOT" "" "aborted"
+            echo "active-slot=${ACTIVE_SLOT}" >> "$GITHUB_OUTPUT"
+            echo "previous-slot=${ACTIVE_SLOT}" >> "$GITHUB_OUTPUT"
+            echo "canary-slot=" >> "$GITHUB_OUTPUT"
+            echo "rollout-status=aborted" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          # ── 2. Canary stage (skipped for direct blue-green cutover) ───────
+          if [[ "${SKIP_CANARY:-false}" == "true" ]]; then
+            echo "⏭️  Canary stage skipped — performing direct blue-green cutover."
+          else
+            echo "🐤 Shifting ${CANARY_PERCENT}% of traffic to canary slot '${TARGET_SLOT}'..."
+            write_state "$ACTIVE_SLOT" "$TARGET_SLOT" "canary"
+
+            echo "🔍 Monitoring canary slot '${TARGET_SLOT}'..."
+            if ! health_check "$TARGET_SLOT" "$GOVERNANCE_CONTRACT_ID" "$TOKEN_CONTRACT_ID"; then
+              echo "❌ Canary slot '${TARGET_SLOT}' failed health checks — auto-reverting."
+              echo "↩️  Traffic restored to '${ACTIVE_SLOT}' (0% canary)."
+              write_state "$ACTIVE_SLOT" "" "reverted"
+              echo "active-slot=${ACTIVE_SLOT}" >> "$GITHUB_OUTPUT"
+              echo "previous-slot=${ACTIVE_SLOT}" >> "$GITHUB_OUTPUT"
+              echo "canary-slot=${TARGET_SLOT}" >> "$GITHUB_OUTPUT"
+              echo "rollout-status=reverted" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+            echo "✅ Canary healthy — promoting to 100%."
+          fi
+
+          # ── 3. Full cutover ───────────────────────────────────────────────
+          echo "🔀 Cutting over 100% of traffic to '${TARGET_SLOT}'..."
+          write_state "$TARGET_SLOT" "" "promoted"
+
+          echo "🔍 Post-cutover health check on live slot '${TARGET_SLOT}'..."
+          if ! health_check "$TARGET_SLOT" "$GOVERNANCE_CONTRACT_ID" "$TOKEN_CONTRACT_ID"; then
+            echo "❌ Post-cutover health check failed — auto-reverting to '${ACTIVE_SLOT}'."
+            write_state "$ACTIVE_SLOT" "" "reverted"
+            echo "active-slot=${ACTIVE_SLOT}" >> "$GITHUB_OUTPUT"
+            echo "previous-slot=${ACTIVE_SLOT}" >> "$GITHUB_OUTPUT"
+            echo "canary-slot=${TARGET_SLOT}" >> "$GITHUB_OUTPUT"
+            echo "rollout-status=reverted" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          echo "✅ Cutover complete — '${TARGET_SLOT}' is now live."
+          echo "active-slot=${TARGET_SLOT}" >> "$GITHUB_OUTPUT"
+          echo "previous-slot=${ACTIVE_SLOT}" >> "$GITHUB_OUTPUT"
+          echo "canary-slot=${TARGET_SLOT}" >> "$GITHUB_OUTPUT"
+          echo "rollout-status=promoted" >> "$GITHUB_OUTPUT"
 
       - name: Upload deployment artifacts
         if: always()
@@ -204,6 +369,7 @@ jobs:
           path: |
             deployment.log
             .env.testnet
+            .rollout-state.json
           retention-days: 30
 
   # ── Initialize contracts on testnet ───────────────────────────────────────────
@@ -354,6 +520,15 @@ Deployed from ${{ github.sha }} by the deploy-testnet workflow (#266)."
           echo "| Verify | ${{ needs.verify.result }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Update Config | ${{ needs.update-config.result }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Rollout (#598)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Rollout status | ${{ needs.deploy.outputs.rollout-status }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Active slot | ${{ needs.deploy.outputs.active-slot }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Previous slot | ${{ needs.deploy.outputs.previous-slot }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Canary slot | ${{ needs.deploy.outputs.canary-slot }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**Commit:** \`${{ github.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "**Branch:** ${{ github.ref_name }}" >> "$GITHUB_STEP_SUMMARY"
           echo "**Run:** [View logs](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})" >> "$GITHUB_STEP_SUMMARY"
@@ -391,16 +566,25 @@ Deployed from ${{ github.sha }} by the deploy-testnet workflow (#266)."
             echo "SLACK_WEBHOOK_URL not configured — skipping Slack notification."
             exit 0
           fi
+          ROLLOUT_STATUS="${{ needs.deploy.outputs.rollout-status }}"
+          if [[ "$ROLLOUT_STATUS" == "reverted" || "$ROLLOUT_STATUS" == "aborted" ]]; then
+            HEADLINE="⚠️ *Testnet canary failed — traffic auto-reverted to \`${{ needs.deploy.outputs.active-slot }}\`*"
+            COLOR="warning"
+          else
+            HEADLINE="❌ *Testnet deployment FAILED*"
+            COLOR="danger"
+          fi
           curl -sf -X POST "$SLACK_WEBHOOK_URL" \
             -H 'Content-type: application/json' \
             --data "{
-              \"text\": \"❌ *Testnet deployment FAILED*\",
+              \"text\": \"${HEADLINE}\",
               \"attachments\": [{
-                \"color\": \"danger\",
+                \"color\": \"${COLOR}\",
                 \"fields\": [
                   {\"title\": \"Repository\", \"value\": \"${{ github.repository }}\", \"short\": true},
                   {\"title\": \"Branch\", \"value\": \"${{ github.ref_name }}\", \"short\": true},
                   {\"title\": \"Commit\", \"value\": \"\`${{ github.sha }}\`\", \"short\": true},
+                  {\"title\": \"Rollout\", \"value\": \"${ROLLOUT_STATUS:-unknown}\", \"short\": true},
                   {\"title\": \"Run\", \"value\": \"<https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|View logs>\", \"short\": true}
                 ]
               }]

@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// OpenTelemetry bootstrap MUST be the first import so that instrumented
+// modules (http, express, pg, redis, …) are patched before they are loaded.
+import { shutdownTracing } from "./tracing";
+
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -36,6 +40,8 @@ import apiKeysRoutes from "./routes/apiKeys";
 import adminAuditLogRoutes from "./routes/adminAuditLog";
 import adminTokenRoutes from "./routes/adminToken";
 import cspReportRoutes from "./routes/cspReport";
+import commentRoutes from "./routes/comments";
+import searchRoutes from "./routes/search";
 import {
   notFoundHandler,
   globalErrorHandler,
@@ -71,14 +77,14 @@ const allowedOrigins = env.allowedOrigins;
 const corsOptions: cors.CorsOptions = {
   origin(origin, callback) {
     // Allow requests with no origin (curl, server-to-server, health checks)
-    if (!origin || config.ALLOWED_ORIGINS.includes(origin)) {
+    if (!origin || allowedOrigins.includes(origin)) {
       callback(null, true);
     } else {
       callback(new Error(`CORS: origin '${origin}' not allowed`));
     }
   },
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "If-None-Match", "X-Request-Id"],
+  allowedHeaders: ["Content-Type", "Authorization", "If-None-Match", "X-Request-Id", "traceparent", "tracestate"],
   exposedHeaders: ["ETag", "X-Record-Count", "X-Truncated", "X-Request-Id", "X-Cache", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "X-RateLimit-Tier"],
   credentials: true,
   // Tells browsers to cache the preflight response for 10 minutes
@@ -96,8 +102,35 @@ app.set("trust proxy", env.trustProxy);
 // helmet()'s defaults don't match our baseline hardening requirements
 // (HSTS max-age, Referrer-Policy), so they're set explicitly here.
 // See docs/security/SEC-012-content-security-policy.md for the CSP policy.
+//
+// SEC-012 CSP: mirrors the Nginx policy so the API responses carry the same
+// directives. `connect-src` additionally allows the configured API origin and
+// the Stellar Horizon / Soroban RPC origins the frontend talks to.
+const cspDirectives: Record<string, string[]> = {
+  defaultSrc: ["'self'"],
+  scriptSrc: ["'self'"],
+  styleSrc: ["'self'"],
+  imgSrc: ["'self'", "data:"],
+  connectSrc: [
+    "'self'",
+    ...(env.publicApiOrigin ? [env.publicApiOrigin] : []),
+    ...env.stellarOrigins,
+  ],
+  objectSrc: ["'none'"],
+  baseUri: ["'self'"],
+  formAction: ["'self'"],
+  frameAncestors: ["'none'"],
+  upgradeInsecureRequests: [],
+  reportUri: ["/csp-report"],
+  reportTo: ["csp-endpoint"],
+};
+
 app.use(
   helmet({
+    contentSecurityPolicy: {
+      useDefaults: false,
+      directives: cspDirectives,
+    },
     hsts: {
       maxAge: 31536000, // 1 year, in seconds
       includeSubDomains: true,
@@ -107,6 +140,12 @@ app.use(
     referrerPolicy: { policy: "strict-origin-when-cross-origin" },
   })
 );
+
+// Reporting API endpoint for CSP violation reports (SEC-012).
+app.use((_req, res, next) => {
+  res.setHeader("Reporting-Endpoints", 'csp-endpoint="/csp-report"');
+  next();
+});
 
 // Cross-origin isolation (COOP/COEP) and Permissions-Policy — additive
 // hardening on top of the baseline helmet headers above. See
@@ -122,6 +161,7 @@ app.use(metricsMiddleware);
 // CSP violation reports forwarded by Nginx (SEC-012) — mounted before auth
 // since the browser-originated report never carries an API key, and before
 // the global JSON parser so the route's smaller body cap applies (#516).
+// Exposes POST /csp-report (the report-uri / Reporting-Endpoints target).
 app.use("/", cspReportRoutes);
 
 app.use(jsonBodyParser());
@@ -155,6 +195,11 @@ app.use("/api/leaderboard", leaderboardRoutes);
 app.use("/api", apiKeysRoutes);
 app.use("/api", adminAuditLogRoutes);
 app.use("/api", adminTokenRoutes);
+// Proposal discussion threads (#689) — comment routes apply admin auth
+// internally to their moderation endpoints.
+app.use("/api", commentRoutes);
+// Proposal search (#692) — queries the indexer search index.
+app.use("/api", searchRoutes);
 
 // Catch unmatched routes — must come after all real route registrations.
 app.use(notFoundHandler);
@@ -179,7 +224,9 @@ const SHUTDOWN_TIMEOUT_MS = 30_000;
  *   1. Stop the HTTP server accepting new connections.
  *   2. Wait up to SHUTDOWN_TIMEOUT_MS for in-flight requests to finish.
  *   3. Close the Redis connection cleanly.
- *   4. Log the drain count and exit.
+ *   4. Flush and shut down the OpenTelemetry SDK so buffered spans reach the
+ *      collector before the process exits.
+ *   5. Log the drain count and exit.
  *
  * Any error during shutdown is logged but does not prevent process exit so
  * the container is always released by the orchestrator.
@@ -233,6 +280,14 @@ function registerGracefulShutdown(server: http.Server): void {
       }
     }
 
+    // Flush buffered spans to the OTLP collector before exiting.
+    try {
+      await shutdownTracing();
+      console.log("[shutdown] tracing SDK flushed and shut down");
+    } catch (traceErr) {
+      console.error("[shutdown] tracing shutdown error:", traceErr);
+    }
+
     console.log(
       `[shutdown] complete — drained ${inflightRequests === 0 ? "all" : "partial"} requests`
     );
@@ -248,8 +303,8 @@ function registerGracefulShutdown(server: http.Server): void {
 connectRedis(env.redisUrl).then(() => {
   const server = http.createServer(app);
   registerGracefulShutdown(server);
-  server.listen(config.PORT, () =>
-    console.log(`[server] listening on :${config.PORT}`)
+  server.listen(env.port, () =>
+    console.log(`[server] listening on :${env.port}`)
   );
   startBucketRefresh();
 });

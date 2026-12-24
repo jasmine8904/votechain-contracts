@@ -6,7 +6,8 @@
   "scripts": {
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "size": "node scripts/widget-size.js"
+    "size": "node scripts/widget-size.js",
+    "test": "node --test tests/*.test.js"
   },
   "devDependencies": {
     "typescript": "5.4.5",

@@ -47,7 +47,6 @@ import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { getConfig } from "../config";
 import { log } from "./requestTracing";
-import { getConfig } from "./config";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -283,9 +282,15 @@ function authenticate(
   }
 
   // ── Step 4: Verify stellarAddress matches admin ────────────────────────
+  // Fail closed: if ADMIN_STELLAR_ADDRESS is unset or the token's address
+  // does not match it exactly, the request is rejected.
   const adminAddress = getConfig().adminStellarAddress;
 
-  if (!adminAddress || payload.stellarAddress !== adminAddress) {
+  if (
+    !adminAddress ||
+    typeof payload.stellarAddress !== "string" ||
+    payload.stellarAddress !== adminAddress
+  ) {
     recordFailure(ip, "stellar_address_mismatch");
     res.status(403).json({
       error: {
@@ -299,5 +304,30 @@ function authenticate(
 
   // ── All checks passed ──────────────────────────────────────────────────
   res.locals.adminToken = payload;
+  res.locals.adminAddress = payload.stellarAddress;
   next();
+}
+
+/**
+ * Returns the authenticated admin's Stellar address for the current request.
+ * Throws if the request did not pass through `adminAuth` / `adminRefreshAuth`,
+ * so admin route handlers fail closed when the middleware is misconfigured.
+ */
+export function getAuthenticatedAdmin(req: Request, res: Response): string {
+  const token = res.locals.adminToken as AdminTokenPayload | undefined;
+  const adminAddress = getConfig().adminStellarAddress;
+
+  if (!token || !adminAddress || token.stellarAddress !== adminAddress) {
+    throw new Error("Admin authentication context is missing or invalid");
+  }
+
+  return token.stellarAddress;
+}
+
+/**
+ * Resets in-memory rate-limit and brute-force state. Intended for tests only.
+ */
+export function resetAdminAuthState(): void {
+  rateLimitMap.clear();
+  failureMap.clear();
 }
